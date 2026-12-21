@@ -340,16 +340,12 @@ fun HistorySessionCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SuggestionChip(
-                        onClick = {},
-                        label = { Text("${session.totalSteps} steps") }
-                    )
-                    SuggestionChip(
-                        onClick = {},
-                        label = { Text("${session.durationMs / 1000}s") }
-                    )
-                }
+                // Step count and duration are facts about the run, not actions:
+                // render them as text, never as tappable chips that do nothing.
+                Text(
+                    text = "${session.totalSteps} steps · ${session.durationMs / 1000}s",
+                    style = MaterialTheme.typography.labelLarge
+                )
 
                 Badge(containerColor = MaterialTheme.colorScheme.secondaryContainer) {
                     Text(
