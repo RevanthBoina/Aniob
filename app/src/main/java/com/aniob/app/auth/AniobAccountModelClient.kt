@@ -3,6 +3,7 @@ package com.aniob.app.auth
 import com.aniob.app.BuildConfig
 import com.aniob.app.network.AniobHttpClientSingleton
 import com.aniob.app.provider.AniobEgressLedger
+import com.aniob.app.provider.EgressDataCategory
 import com.aniob.core.auth.AniobAccessGrant
 import com.aniob.core.auth.AniobAccessResult
 import com.aniob.core.auth.AniobAccountHttp
@@ -147,7 +148,16 @@ class AniobAccountModelClient(
         return when (outcome) {
             is Attempt.Done -> {
                 health.recordSuccess(endpoint)
-                AniobEgressLedger.record(name, model, userText.length + instructions.length, outcome.text.length, clock.now() - started)
+                AniobEgressLedger.record(
+                    name, model, userText.length + instructions.length, outcome.text.length, clock.now() - started,
+                    buildSet<EgressDataCategory> {
+                        // stream() serves both Q&A and action steps; the screenshot is the one
+                        // category provable here. Screen text rides inside the prompt text and
+                        // is declared by the action-step callers of the gateway provider.
+                        add(EgressDataCategory.USER_PROMPT)
+                        if (!screenshotBase64.isNullOrBlank()) add(EgressDataCategory.SCREENSHOT)
+                    }
+                )
                 outcome.text
             }
             is Attempt.Unauthorized -> throw AniobAccountHttp.failure(GatewayFailureKind.AUTH, 401, endpoint, "sign in again in Settings")
