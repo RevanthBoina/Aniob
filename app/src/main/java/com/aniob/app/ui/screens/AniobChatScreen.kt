@@ -70,6 +70,7 @@ fun AniobChatScreen(
     onOpenSetup: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
     onDismissInterrupted: () -> Unit = {},
+    onContinueInterrupted: () -> Unit = {},
     onDismissRecovery: () -> Unit = {},
     onRunAgain: (String) -> Unit = {},
     onViewSteps: () -> Unit = {},
@@ -199,13 +200,9 @@ fun AniobChatScreen(
             StatusBanner(
                 kind = BannerKind.WARNING,
                 title = "Task was interrupted",
-                body = "\"${uiState.interruptedSummary.prompt}\" stopped when Aniob restarted.",
-                actionLabel = "Resume",
-                onAction = {
-                    val p = uiState.interruptedSummary.prompt
-                    onDismissInterrupted()
-                    onSubmitTask(p)
-                },
+                body = "\"${uiState.interruptedSummary.prompt}\" stopped when Aniob restarted. Check the current screen before continuing.",
+                actionLabel = "Check & continue",
+                onAction = onContinueInterrupted,
                 onDismiss = onDismissInterrupted,
                 modifier = Modifier.padding(bottom = 8.dp)
             )
