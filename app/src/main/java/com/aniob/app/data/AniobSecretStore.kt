@@ -7,7 +7,6 @@ import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import java.security.MessageDigest
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -18,15 +17,29 @@ import javax.crypto.spec.SecretKeySpec
  * Uses Jetpack Security (Tink): an AES256-GCM `MasterKey` in the Android Keystore wraps
  * AES256-SIV key encryption and AES256-GCM value encryption.
  *
- * Resilience policy:
- * 1. If the Tink keyset is corrupted (e.g. after an OS update or backup restore), deletes the
- *    corrupted secret preferences file once and recreates it.
- * 2. If the hardware Keystore is unavailable (some emulators, custom ROMs, or JVM test
- *    environments), falls back to software AES-256-GCM encryption (`KEY_API_FALLBACK_ENC`) +
- *    process-wide volatile cache so user-configured OmniRoute credentials always persist without
- *    ever storing a plaintext API key on disk.
+ * Security levels ([SecurityLevel]) — the store never claims more than it has:
+ *  - [SecurityLevel.KEYSTORE_ENCRYPTED]: the key persists in the Keystore-backed encrypted
+ *    preferences file. This is the normal path on every supported Android version.
+ *  - [SecurityLevel.SESSION_ONLY]: the Keystore-backed store could not be created (corrupted
+ *    keyset after a backup restore, some test environments). The key is held **in memory for
+ *    this process only** and is never written to disk in any form — not plaintext, and not
+ *    under a software-derived key whose salt sat next to the ciphertext (that scheme was
+ *    obfuscation, not protection, and has been removed; see docs/ADR/0001).
+ *    Callers must tell the user the key will need re-entry after a restart.
+ *
+ * Migration: values written by older builds are read exactly once — a legacy plaintext entry
+ * or the old software-AES-GCM ciphertext — moved into the current level, and deleted from the
+ * plaintext preferences file. Credentials are never silently destroyed: on a device whose
+ * Keystore store works, the migrated value lands in encrypted storage; otherwise it survives
+ * for the current session in memory.
+ *
+ * Resilience: if the Tink keyset is corrupted (e.g. after an OS update or backup restore), the
+ * corrupted secret preferences file is deleted once and recreated.
  */
 class AniobSecretStore(context: Context) {
+
+    /** How strongly the API key is protected right now. See the class doc. */
+    enum class SecurityLevel { KEYSTORE_ENCRYPTED, SESSION_ONLY }
 
     private val appContext = context.applicationContext
 
@@ -55,16 +68,32 @@ class AniobSecretStore(context: Context) {
                 runCatching { appContext.deleteSharedPreferences(SECRET_PREFS) }
                 return createEncryptedPrefs(recoverOnFailure = false)
             }
-            Log.w(TAG, "EncryptedSharedPreferences unavailable; using software AES-GCM fallback: ${e.javaClass.simpleName}")
+            Log.w(
+                TAG,
+                "Keystore-backed encrypted store unavailable (${e.javaClass.simpleName});" +
+                    " secrets will be session-only (memory), never persisted weakly."
+            )
             null
         }
     }
 
-    /** True when either the hardware-backed store or software AES-GCM fallback is operational. */
+    /** The real protection level of stored secrets right now. */
+    val securityLevel: SecurityLevel
+        get() = if (encryptedPrefs != null) SecurityLevel.KEYSTORE_ENCRYPTED else SecurityLevel.SESSION_ONLY
+
+    /** True only when the key persists in Keystore-backed encrypted storage. */
+    val isSecurelyPersisted: Boolean get() = securityLevel == SecurityLevel.KEYSTORE_ENCRYPTED
+
+    /**
+     * True when a key can be accepted without ever writing plaintext (or weakly-derivable
+     * ciphertext) to disk: securely persisted, or held in memory for this session.
+     * This is an availability statement, **not** a security-level claim — use
+     * [isSecurelyPersisted]/[securityLevel] for anything user-facing about protection.
+     */
     val isAvailable: Boolean get() = true
 
     /**
-     * Returns the stored key, migrating a legacy plaintext value on first read.
+     * Returns the stored key, migrating a legacy value on first read.
      */
     fun getOmniRouteApiKey(): String {
         val encrypted = encryptedPrefs
@@ -75,16 +104,22 @@ class AniobSecretStore(context: Context) {
             }
         }
 
-        // Check software AES-GCM fallback ciphertext
-        val fallbackCipher = plainPrefs.getString(KEY_API_FALLBACK_ENC, null)
-        if (!fallbackCipher.isNullOrBlank()) {
-            val decrypted = decryptSoftwareFallback(fallbackCipher)
+        // One-time migration read of the old software-AES-GCM ciphertext (pre-ADR-0001 builds).
+        // The writing side of that scheme is gone; this only rescues the user's existing key
+        // into the current store, then deletes the legacy on-disk copy either way.
+        val legacyCipher = plainPrefs.getString(KEY_API_FALLBACK_ENC, null)
+        if (!legacyCipher.isNullOrBlank()) {
+            val decrypted = decryptLegacyFallback(legacyCipher)
+            plainPrefs.edit()
+                .remove(KEY_API_FALLBACK_ENC)
+                .remove(KEY_FALLBACK_SALT)
+                .apply()
             if (decrypted != null) {
                 if (encrypted != null) {
                     encrypted.edit().putString(KEY_API, decrypted).apply()
-                    plainPrefs.edit().remove(KEY_API_FALLBACK_ENC).apply()
                 }
                 cachedApiKey = decrypted
+                Log.i(TAG, "migrated OmniRoute API key from legacy fallback storage")
                 return decrypted
             }
         }
@@ -92,7 +127,6 @@ class AniobSecretStore(context: Context) {
         val legacy = plainPrefs.getString(KEY_API, "") ?: ""
         if (legacy.isNotEmpty()) {
             setOmniRouteApiKey(legacy)
-            plainPrefs.edit().remove(KEY_API).apply()
             Log.i(TAG, "migrated OmniRoute API key from plaintext prefs into encrypted storage")
             return legacy
         }
@@ -100,7 +134,7 @@ class AniobSecretStore(context: Context) {
         return cachedApiKey ?: ""
     }
 
-    /** Stores (or clears, when [apiKey] is blank) the key. */
+    /** Stores (or clears, when [apiKey] is blank) the key at the current [securityLevel]. */
     fun setOmniRouteApiKey(apiKey: String) {
         val trimmed = apiKey.trim()
         cachedApiKey = trimmed
@@ -109,21 +143,16 @@ class AniobSecretStore(context: Context) {
             encrypted.edit().apply {
                 if (trimmed.isBlank()) remove(KEY_API) else putString(KEY_API, trimmed)
             }.apply()
-            if (plainPrefs.contains(KEY_API_FALLBACK_ENC)) {
-                plainPrefs.edit().remove(KEY_API_FALLBACK_ENC).apply()
-            }
-        } else {
-            plainPrefs.edit().apply {
-                if (trimmed.isBlank()) {
-                    remove(KEY_API_FALLBACK_ENC)
-                } else {
-                    val cipherText = encryptSoftwareFallback(trimmed)
-                    if (cipherText != null) putString(KEY_API_FALLBACK_ENC, cipherText)
-                }
-            }.apply()
+        } else if (trimmed.isNotBlank()) {
+            Log.w(TAG, "Keystore-backed store unavailable; API key held in memory for this session only")
         }
-        // Never leave a plaintext copy behind, including one written by an older build.
-        if (plainPrefs.contains(KEY_API)) plainPrefs.edit().remove(KEY_API).apply()
+        // Session-only mode writes nothing; secure mode supersedes legacy copies. Either way,
+        // no plaintext or legacy-fallback copy of the key may remain in the plaintext file.
+        plainPrefs.edit()
+            .remove(KEY_API)
+            .remove(KEY_API_FALLBACK_ENC)
+            .remove(KEY_FALLBACK_SALT)
+            .apply()
     }
 
     /**
@@ -139,37 +168,25 @@ class AniobSecretStore(context: Context) {
         plainPrefs.edit().putString(KEY_BASE_URL, trimmed).apply()
     }
 
-    private fun deriveFallbackKey(): SecretKeySpec {
-        var salt = plainPrefs.getString(KEY_FALLBACK_SALT, null)
-        if (salt.isNullOrBlank()) {
-            val randomBytes = ByteArray(16)
-            SecureRandom().nextBytes(randomBytes)
-            salt = Base64.encodeToString(randomBytes, Base64.NO_WRAP)
-            plainPrefs.edit().putString(KEY_FALLBACK_SALT, salt).apply()
-        }
+    /**
+     * Derives the pre-ADR-0001 fallback key from the **existing** stored salt, for reading a
+     * legacy ciphertext once. Returns null when no salt exists (no legacy value to rescue) and
+     * never creates a new salt — the writing side of that scheme no longer exists.
+     */
+    private fun legacyFallbackKey(): SecretKeySpec? {
+        val salt = plainPrefs.getString(KEY_FALLBACK_SALT, null)?.takeIf { it.isNotBlank() } ?: return null
         val digest = MessageDigest.getInstance("SHA-256")
         val keyBytes = digest.digest("aniob.omniroute.${appContext.packageName}.$salt".toByteArray(Charsets.UTF_8))
         return SecretKeySpec(keyBytes, "AES")
     }
 
-    private fun encryptSoftwareFallback(plainText: String): String? = runCatching {
-        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, deriveFallbackKey(), GCMParameterSpec(128, iv))
-        val encryptedBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
-        val combined = ByteArray(iv.size + encryptedBytes.size)
-        System.arraycopy(iv, 0, combined, 0, iv.size)
-        System.arraycopy(encryptedBytes, 0, combined, iv.size, encryptedBytes.size)
-        Base64.encodeToString(combined, Base64.NO_WRAP)
-    }.getOrNull()
-
-    private fun decryptSoftwareFallback(encoded: String): String? = runCatching {
+    private fun decryptLegacyFallback(encoded: String): String? = runCatching {
         val combined = Base64.decode(encoded, Base64.NO_WRAP)
         if (combined.size <= 12) return@runCatching null
         val iv = combined.copyOfRange(0, 12)
         val cipherBytes = combined.copyOfRange(12, combined.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, deriveFallbackKey(), GCMParameterSpec(128, iv))
+        cipher.init(Cipher.DECRYPT_MODE, legacyFallbackKey() ?: return@runCatching null, GCMParameterSpec(128, iv))
         String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
     }.getOrNull()
 

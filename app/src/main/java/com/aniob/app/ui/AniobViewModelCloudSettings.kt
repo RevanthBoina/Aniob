@@ -69,32 +69,34 @@ fun AniobViewModel.saveCloudSettings(apiKey: String, model: String, baseUrl: Str
         }
         return
     }
-    if (!secretStore.isAvailable) {
-        _uiState.update {
-            it.copy(
-                cloudTest = CloudTestUiState(
-                    result = CloudTestResult.INVALID_SETUP,
-                    message = "This device cannot store the key securely, so Cloud AI stays off."
-                )
-            )
-        }
-        return
-    }
-
     val cleanedModel = AniobProviderConfig.sanitizeModel(model)
     secretStore.setOmniRouteApiKey(key)
     secretStore.setOmniRouteBaseUrl(address)
     app.getSharedPreferences("aniob_prefs", Context.MODE_PRIVATE).edit()
         .putString("omniroute_model", cleanedModel).apply()
+    // Transparent safer mode (ADR-0001): when the Keystore-backed store is unavailable the key
+    // lives in memory for this session only. Say so plainly instead of claiming it was saved
+    // securely; never fall back to a weakly-derived on-disk copy.
+    val sessionOnly = secretStore.securityLevel ==
+        com.aniob.app.data.AniobSecretStore.SecurityLevel.SESSION_ONLY
     _uiState.update {
         it.copy(
             omnirouteApiKey = key,
             omnirouteBaseUrl = address,
             omnirouteModel = cleanedModel,
-            omnirouteConnectionStatus = "Saved ✓ · Model: $cleanedModel",
+            omnirouteConnectionStatus = if (sessionOnly) {
+                "Saved for this session only · Model: $cleanedModel"
+            } else {
+                "Saved ✓ · Model: $cleanedModel"
+            },
             cloudTest = CloudTestUiState(
                 result = CloudTestResult.SAVED,
-                message = "Saved. Run Test connection to confirm the gateway answers."
+                message = if (sessionOnly) {
+                    "Saved for this session only. This device cannot store the key securely" +
+                        " across restarts, so add it again after Aniob restarts."
+                } else {
+                    "Saved. Run Test connection to confirm the gateway answers."
+                }
             )
         )
     }
