@@ -193,6 +193,7 @@ fun AniobMainScreen(viewModel: AniobViewModel) {
                         onOpenSetup = { viewModel.navigateTo(AniobRoute.ONBOARDING) },
                         onOpenSkills = { viewModel.navigateTo(AniobRoute.SKILLS) },
                         onDismissInterrupted = { viewModel.dismissInterruptedSummary() },
+                        onContinueInterrupted = { viewModel.continueInterruptedTask() },
                         onDismissRecovery = { viewModel.dismissRecoveryBanner() },
                         onRunAgain = { prompt -> viewModel.submitTask(prompt) },
                         onViewSteps = { viewModel.setShowTrackerSheet(true) },
