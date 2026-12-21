@@ -20,7 +20,7 @@ These are implemented areas, not guarantees that a particular task will work. So
 
 - JDK 17.
 - Android SDK Platform 35; Aniob has `minSdk` 30, so a device or emulator must run Android 11/API 30 or newer to run it.
-- Gradle 9.3.1 installed separately. **No Gradle Wrapper is committed.** Android Studio is recommended for installing/configuring the SDK and opening the project.
+- The **checked-in Gradle 9.3.1 wrapper** (`./gradlew`, distribution SHA-256 pinned) downloads and verifies the build toolchain — no separate Gradle install is needed. Android Studio is recommended for installing/configuring the SDK and opening the project.
 
 ### Set up and build
 
@@ -55,7 +55,7 @@ These are implemented areas, not guarantees that a particular task will work. So
 
 To install and launch the debug variant, select the `app` run configuration in Android Studio, connect an API 30+ device or emulator, and choose **Run**. The debug key is only for local development. Never commit it, other signing keys, credentials, `.env`, provider API keys, downloaded model files, or `local.properties`. Release builds require a separately managed signing keystore; the release workflow reads it from protected GitHub Actions secrets (`RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD`) and fails if they are missing. It never substitutes a debug key. `google-services.json` is optional for the current build; the plugin is configured to warn when it is absent. Cloud-provider configuration is user-supplied; see [OmniRoute setup](docs/OMNIROUTE_SETUP.md).
 
-The test and lint task selectors above are the same ones configured in [CI](.github/workflows/ci.yml). The `assembleDebug` command is the Android packaging task; this sandbox could not run Gradle locally, so see [Roadmap and known issues](#roadmap-and-known-issues) for the current CI blocker. `bash scripts/ci-preflight.sh` runs additional project checks, including remote model URL checks that require network access.
+The test and lint task selectors above are the same ones configured in [CI](.github/workflows/ci.yml): every PR runs the preflight guards, the core/app JVM (Robolectric) unit tests, and Android lint. The `assembleDebug` command is the Android packaging task. Instrumentation tests under `app/src/androidTest` require an emulator or device and are **not** part of CI — see [Testing and evaluation](docs/TESTING_AND_EVALUATION.md) for what each tier does and does not prove. `bash scripts/ci-preflight.sh` runs additional project checks, including remote model URL checks that require network access.
 
 ## Architecture
 
@@ -70,6 +70,8 @@ The root Gradle build supplies plugin configuration and [`gradle/libs.versions.t
 
 **Typical task flow:** `AniobChatScreen` submits text to `AniobViewModel.submitTask`. The core `WorkflowRouter` handles supported direct workflows or delegates to the existing automation path. `AniobExecutionRouter` selects among available direct intents, fast paths, skills, and local/cloud model providers; `StepPipeline` coordinates each proposed action with the app's safety, capability, and approval checks. The Android adapters dispatch supported actions, verification feeds the outcome back to the UI, and app state/history are updated. `docs/APP_DISCOVERY_AND_LAUNCH.md` describes the app-launch path in more detail.
 
+**Documentation:** [Design.md](Design.md) is the authoritative product specification. The source-verified action catalogue is [docs/AGENT_ACTIONS.md](docs/AGENT_ACTIONS.md); architecture, task lifecycle/recovery, privacy data-flow, threat model, permissions, retention, providers/egress, memory/skills, testing, device compatibility and release/recovery docs live under [docs/](docs/), with decisions in [docs/ADR/](docs/ADR/).
+
 ## Research benchmarking
 
 The [controlled benchmark protocol](docs/RESEARCH_BENCHMARK.md) describes experience ablations, verified resets, independent scoring, and machine-readable exports. Its fixture tests validate the harness; they are not device performance results.
@@ -80,7 +82,7 @@ The [controlled benchmark protocol](docs/RESEARCH_BENCHMARK.md) describes experi
 | --- | --- |
 | **Released** | The latest published release is [v1.0.4](https://github.com/RevanthBoina/Aniob/releases/tag/v1.0.4), which added the app-discovery and launch layer to the UI-automation flow. See the release notes for its scope. |
 | **Resolved / CI toolchain** | The KSP 2.3.5 JVM test / headless CI issue ([upstream KSP issue #2763](https://github.com/google/ksp/issues/2763)) and Android lint hardware declaration check are resolved with KSP 2.3.6 and the telephony `<uses-feature>` declaration. All preflight, JVM unit tests, and lint pass cleanly in CI. |
-| **Planned features** | No additional feature work is currently filed or approved as a roadmap item. New proposals can be submitted with the [feature-request form](https://github.com/RevanthBoina/Aniob/issues/new?template=feature_request.yml); issues are proposals, not delivery promises. |
+| **Planned features** | No additional feature work is currently filed or approved as a roadmap item. New proposals can be submitted with the [feature-request form](https://github.com/RevanthBoina/Aniob/issues/new?template=feature_request.yml); issues are proposals, not delivery promises. The evidence-labelled engineering roadmap (verified / incomplete / blocked / deferred) lives in [docs/ROADMAP.md](docs/ROADMAP.md). |
 
 The open issue list is the source for new tracked work: [open Aniob issues](https://github.com/RevanthBoina/Aniob/issues). Android automation is permission- and device-dependent, and the remote URL preflight needs network access.
 
