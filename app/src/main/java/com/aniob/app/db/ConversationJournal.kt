@@ -56,6 +56,18 @@ class ConversationJournalStore(private val db: AniobDatabase) {
         db.conversationJournalDao().finish(taskId, outcome, reason, response)
         ConversationStore(db.conversationDao()).finishTask(task.conversationId, taskId, outcome, reason)
     }
+
+    /** Persists the sealed result and conversation terminal state atomically before recovery is cleared. */
+    suspend fun finishWithOutcome(taskId: String, outcome: com.aniob.core.outcome.SealedOutcome) = db.withTransaction {
+        OutcomeStore(db.taskOutcomeDao()).record(taskId, outcome)
+        val task = db.conversationJournalDao().task(taskId) ?: return@withTransaction
+        if (task.outcome != "RUNNING") return@withTransaction
+        db.conversationJournalDao().finish(taskId, outcome.outcome.name, outcome.reason, outcome.reason)
+        ConversationStore(db.conversationDao()).finishTask(
+            task.conversationId, taskId, outcome.outcome.name, outcome.reason
+        )
+    }
+
     suspend fun recover(before: Long) {
         db.conversationJournalDao().interrupted(before).forEach {
             finish(it.taskId, "INTERRUPTED", "Process ended before a terminal outcome was recorded; cause unknown")

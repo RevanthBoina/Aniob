@@ -67,6 +67,41 @@ class AniobInterruptedTaskTest {
     }
 
     @Test
+    fun `snapshot preserves the in-flight effect when the database marker write is missing`() {
+        val snapshot = TaskRecoverySnapshot(
+            taskId = "task_snapshot_fallback",
+            originalInstruction = "Send the reply",
+            lastKnownTaskStatus = "RUNNING",
+            currentStep = 3,
+            lastKnownEffect = "verified: Opened Messages; may have happened: Tap Send"
+        )
+
+        val restored = TaskRecoverySnapshot.fromJson(snapshot.toJson())!!
+
+        assertEquals(
+            "verified: Opened Messages; may have happened: Tap Send",
+            restored.recoveryEffect(null)
+        )
+        assertEquals(
+            "verified: Opened Messages; may have happened: Tap Send",
+            restored.recoveryEffect("older database marker", databaseUpdatedAt = restored.updatedAt - 1)
+        )
+        assertEquals(
+            "newer database marker",
+            restored.recoveryEffect("newer database marker", databaseUpdatedAt = restored.updatedAt + 1)
+        )
+        assertEquals(
+            "database marker",
+            TaskRecoverySnapshot(
+                taskId = "task_snapshot_fallback",
+                originalInstruction = "Send the reply",
+                lastKnownTaskStatus = "RUNNING",
+                currentStep = 3
+            ).recoveryEffect("database marker")
+        )
+    }
+
+    @Test
     fun `the continuation prompt forbids repeating the uncertain action`() {
         val report = AniobInterruptedTask.parse(
             taskId = "task_5",

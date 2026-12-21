@@ -229,7 +229,7 @@ internal fun AniobViewModel.mayCloseTask(): Boolean = TaskContinuation.mayClose(
  * provider lock all stay alive; only the coroutine returns. [TaskWaitState] says which kind of wait
  * this is so the UI can distinguish "answer me" from "do it on your phone and tell me when done".
  */
-internal fun AniobViewModel.parkTask(pipe: PipelineRun, wait: TaskWaitState, reason: String) {
+internal suspend fun AniobViewModel.parkTask(pipe: PipelineRun, wait: TaskWaitState, reason: String) {
     pipe.parked = true
     taskWaitState = wait
     _uiState.update {

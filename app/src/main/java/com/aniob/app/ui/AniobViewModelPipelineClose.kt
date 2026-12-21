@@ -297,7 +297,8 @@ internal suspend fun AniobViewModel.pipelineComplete(pipe: PipelineRun) {
 
         }
 
-        fun publishCompletion() {
+        var terminalOutcomePersisted = false
+        suspend fun publishCompletion() {
             val closedResult = closedOutcome ?: Outcome.FAILED
             val isDelegated = terminalReason.trim().startsWith("USER_ACTION:", ignoreCase = true)
             val sealed = AniobOutcomeBridge.seal(
@@ -361,9 +362,9 @@ internal suspend fun AniobViewModel.pipelineComplete(pipe: PipelineRun) {
             )
             postSummaryCard(summaryCard)
             // Step 1 invariant: SUCCESS survives only with observer-made evidence; otherwise UNVERIFIED.
-            recordSealedOutcome(task.id, sealed)
+            terminalOutcomePersisted = recordSealedOutcomeAndAwait(task.id, sealed)
             setPhase(AgentPhase.IDLE)
-            clearRunningMarker()
+            if (terminalOutcomePersisted) clearRunningMarker(task.id)
 
             AniobBackgroundController.onTaskFinished(
                 app,
@@ -394,7 +395,8 @@ internal suspend fun AniobViewModel.pipelineComplete(pipe: PipelineRun) {
             updateToIdle {
                 it.copy(
                     activeTask = pipe.task,
-                    statusMessage = resultSummary,
+                    statusMessage = if (terminalOutcomePersisted) resultSummary
+                        else "The result was observed but could not be saved; recovery information was retained.",
                     lastProviderUsed = primaryProvider,
                     chatMessages = it.chatMessages + assistantMessage,
                     researchStatusLine = researchLine ?: it.researchStatusLine,

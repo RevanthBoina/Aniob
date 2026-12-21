@@ -10,5 +10,7 @@ data class ActiveTaskEntity(
     val rawPrompt: String,
     val currentStep: Int,
     val lastKnownEffect: String = "",
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    /** Complete checkpoint payload; nullable for rows created before the recovery snapshot migration. */
+    val recoverySnapshotJson: String? = null
 )

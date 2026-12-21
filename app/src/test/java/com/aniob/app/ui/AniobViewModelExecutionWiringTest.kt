@@ -478,7 +478,7 @@ class AniobViewModelExecutionWiringTest {
     }
 
     @Test
-    fun persistRunningMarkerStoresRecoverySnapshotSeparatelyFromInMemoryContinuation() {
+    fun persistRunningMarkerStoresCompleteRecoverySnapshotInRoom() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<AniobApplication>()
         val vm = AniobViewModel(app)
 
@@ -515,8 +515,55 @@ class AniobViewModelExecutionWiringTest {
             com.aniob.core.domain.ExecutionOutcomeStatus.UNCERTAIN,
             loaded.executionResults.single().status
         )
+        assertEquals("may have happened: tap(Submit)", loaded.lastKnownEffect)
+        val storedEntity = app.database.activeTaskDao().getActiveTask()!!
+        assertNotNull(storedEntity.recoverySnapshotJson)
+        assertEquals("task_pd_1", com.aniob.core.run.TaskRecoverySnapshot.fromJson(storedEntity.recoverySnapshotJson)?.taskId)
 
-        vm.clearRunningMarker()
+        vm.clearRunningMarker("task_pd_1")
+        assertNull(vm.loadPersistedRecoverySnapshot())
+    }
+
+    @Test
+    fun legacyPreferenceRecoverySnapshotIsImportedIntoRoomBeforeRemoval() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<AniobApplication>()
+        val vm = AniobViewModel(app)
+        app.database.activeTaskDao().clearActiveTasks()
+        val legacy = com.aniob.core.run.TaskRecoverySnapshot(
+            taskId = "task_legacy_recovery",
+            originalInstruction = "Save the draft",
+            lastKnownTaskStatus = "RUNNING",
+            currentStep = 2,
+            lastKnownEffect = "may have happened: Tap Save"
+        )
+        app.getSharedPreferences("aniob_task_recovery", android.content.Context.MODE_PRIVATE)
+            .edit().putString("snapshot_json", legacy.toJson()).commit()
+
+        val imported = vm.loadPersistedRecoverySnapshot()
+
+        assertEquals(legacy.taskId, imported?.taskId)
+        val row = app.database.activeTaskDao().getActiveTask()!!
+        assertEquals(legacy.taskId, row.taskId)
+        assertEquals(legacy.lastKnownEffect, row.lastKnownEffect)
+        assertEquals(legacy.toJson(), row.recoverySnapshotJson)
+        assertNull(
+            app.getSharedPreferences("aniob_task_recovery", android.content.Context.MODE_PRIVATE)
+                .getString("snapshot_json", null)
+        )
+    }
+
+    @Test
+    fun clearRunningMarkerDoesNotEraseAnotherTasksRecoverySnapshot() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<AniobApplication>()
+        val vm = AniobViewModel(app)
+        val task = AniobTask(id = "task_marker_owner", rawPrompt = "Open Settings", status = TaskStatus.RUNNING)
+
+        vm.persistRunningMarker(task = task, stepIndex = 1, lastKnownEffect = "tap(Settings)")
+        vm.clearRunningMarker("task_from_a_stale_close")
+
+        assertEquals("task_marker_owner", vm.loadPersistedRecoverySnapshot()?.taskId)
+
+        vm.clearRunningMarker("task_marker_owner")
         assertNull(vm.loadPersistedRecoverySnapshot())
     }
 }

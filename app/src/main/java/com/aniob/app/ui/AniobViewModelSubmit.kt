@@ -97,7 +97,7 @@ fun AniobViewModel.submitTask(prompt: String) {
     }
     lastResumablePipeline = null
 
-    val taskId = "task_${System.currentTimeMillis()}"
+    val taskId = "task_${java.util.UUID.randomUUID()}"
     val submittedChatId = activeConversationId()
     conversationRegistrations[taskId] = viewModelScope.async(Dispatchers.IO) {
         runCatching { conversationJournal.begin(com.aniob.app.db.ConversationTaskEntity(
@@ -468,6 +468,15 @@ fun AniobViewModel.submitTask(prompt: String) {
         // the pipeline is cancelled (Stop) or throws before its own endTask call.
         try {
             executeTaskPipeline(effectiveTask, generation, lane, resolvedShortcut)
+        } catch (e: RecoveryCheckpointException) {
+            app.eventLogger.warn("AniobViewModel", "Recovery checkpoint failed; stopping before another dispatch: ${e.message}")
+            recordSealedOutcome(
+                taskId,
+                SealedOutcome.failed("Recovery state could not be saved. No further action was dispatched; check prior steps before retrying.")
+            )
+            updateToIdle {
+                it.copy(statusMessage = "Recovery could not be saved. Aniob stopped before another action; check prior steps before retrying.")
+            }
         } finally {
             publishResearchRun(
                 app.researchTelemetry.endTaskIfActive(
