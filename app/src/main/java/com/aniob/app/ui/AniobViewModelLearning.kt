@@ -37,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.aniob.app.ui.AniobViewModel.Companion.BACKGROUND_WAIT_MAX_MS
 import com.aniob.app.ui.AniobViewModel.Companion.CONFIRMATION_HISTORY_LIMIT
 import com.aniob.app.ui.AniobViewModel.RememberTransition
@@ -368,6 +369,25 @@ internal fun AniobViewModel.recordSealedOutcome(taskId: String, sealed: SealedOu
             // The SQL guard refused it (or the disk did). Never crash the UI over a result row.
             app.eventLogger.warn("AniobViewModel", "Outcome not stored: ${e.message}")
         }
+    }
+}
+
+/** Terminal pipeline closure waits for both persisted outcome and conversation state before clearing recovery. */
+internal suspend fun AniobViewModel.recordSealedOutcomeAndAwait(taskId: String, sealed: SealedOutcome): Boolean {
+    closeTaskInputChannel(taskId)
+    _uiState.update { state ->
+        if (state.activeTask?.id == taskId || state.lastSealedTaskId == taskId)
+            state.copy(lastSealedOutcome = sealed, lastSealedTaskId = taskId) else state
+    }
+    return try {
+        withContext(Dispatchers.IO) {
+            conversationRegistrations.remove(taskId)?.await()
+            conversationJournal.finishWithOutcome(taskId, sealed)
+        }
+        true
+    } catch (e: android.database.SQLException) {
+        app.eventLogger.warn("AniobViewModel", "Terminal result could not be saved; recovery retained: ${e.message}")
+        false
     }
 }
 

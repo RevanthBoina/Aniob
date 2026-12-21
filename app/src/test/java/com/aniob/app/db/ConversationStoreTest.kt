@@ -121,13 +121,31 @@ class ConversationStoreTest {
             old.version = startVersion
         }
         val migrated = Room.databaseBuilder(context, AniobDatabase::class.java, name)
-            .addMigrations(AniobDatabase.MIGRATION_6_7, ConversationStore.MIGRATION_7_8, AniobDatabase.MIGRATION_8_9)
+            .addMigrations(AniobDatabase.MIGRATION_6_7, ConversationStore.MIGRATION_7_8, AniobDatabase.MIGRATION_8_9, AniobDatabase.MIGRATION_9_10)
             .allowMainThreadQueries().build()
         try {
             migrated.openHelper.writableDatabase.query("SELECT taskId FROM session_scores").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals("historic", cursor.getString(0))
             }
+            val recoveryJson = com.aniob.core.run.TaskRecoverySnapshot(
+                taskId = "migrated_recovery",
+                originalInstruction = "Open Settings",
+                lastKnownTaskStatus = "RUNNING",
+                currentStep = 1,
+                lastKnownEffect = "may have happened: Open Settings"
+            ).toJson()
+            migrated.activeTaskDao().replaceActiveTask(
+                ActiveTaskEntity(
+                    taskId = "migrated_recovery",
+                    rawPrompt = "Open Settings",
+                    currentStep = 1,
+                    lastKnownEffect = "may have happened: Open Settings",
+                    recoverySnapshotJson = recoveryJson
+                )
+            )
+            assertEquals(recoveryJson, migrated.activeTaskDao().getActiveTask()?.recoverySnapshotJson)
+
             val migratedStore = ConversationStore(migrated.conversationDao())
             if (startVersion == 8) {
                 assertEquals("Keep this history", migratedStore.messages("legacy").single().content)

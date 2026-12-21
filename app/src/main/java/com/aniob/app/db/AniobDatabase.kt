@@ -21,7 +21,7 @@ import androidx.room.RoomDatabase
         ConversationEntity::class,
         ChatMessageEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = true
 )
 abstract class AniobDatabase : RoomDatabase() {
@@ -85,6 +85,12 @@ abstract class AniobDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : androidx.room.migration.Migration(9, 10) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE active_tasks ADD COLUMN recoverySnapshotJson TEXT")
+            }
+        }
+
         fun getDatabase(context: Context): AniobDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -99,7 +105,8 @@ abstract class AniobDatabase : RoomDatabase() {
                     OutcomeGuard.MIGRATION_5_6,
                     MIGRATION_6_7,
                     ConversationStore.MIGRATION_7_8,
-                    MIGRATION_8_9
+                    MIGRATION_8_9,
+                    MIGRATION_9_10
                 ).addCallback(OutcomeGuard.callback).build()
                 INSTANCE = instance
                 instance

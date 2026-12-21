@@ -22,8 +22,17 @@ data class TaskRecoverySnapshot(
     val currentStep: Int,
     val pendingInstructions: List<String> = emptyList(),
     val executionResults: List<ActionExecutionRecord> = emptyList(),
+    /** Latest dispatch/wait marker, duplicated here so recovery survives a delayed Room write. */
+    val lastKnownEffect: String = "",
     val updatedAt: Long = System.currentTimeMillis()
 ) {
+    /** Select the newest available effect marker; Room writes asynchronously after this snapshot. */
+    fun recoveryEffect(databaseEffect: String?, databaseUpdatedAt: Long? = null): String {
+        if (databaseEffect.isNullOrBlank()) return lastKnownEffect
+        if (lastKnownEffect.isBlank()) return databaseEffect
+        return if (databaseUpdatedAt != null && databaseUpdatedAt > updatedAt) databaseEffect else lastKnownEffect
+    }
+
     /**
      * Restores this snapshot as an interrupted [TaskContext] and reconciles any uncertain
      * dispatches against [liveScreen] when available. Never auto-replays prior actions.

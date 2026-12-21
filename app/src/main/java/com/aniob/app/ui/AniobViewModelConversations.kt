@@ -220,8 +220,8 @@ internal fun AniobViewModel.buildSummary(
 }
 
 /**
- * Persists the running marker in Room plus a structured [com.aniob.core.run.TaskRecoverySnapshot]
- * so a process death can restore the task as interrupted on next open.
+ * Persists the complete structured [com.aniob.core.run.TaskRecoverySnapshot] in Room before a
+ * dispatch so process-death recovery has one durable source of truth.
  *
  * Scope boundary: in-memory same-process continuation uses `TaskInputChannel` / `activePipeline` /
  * `lastResumablePipeline`, which do NOT survive process death. This marker/snapshot stores the
@@ -229,7 +229,10 @@ internal fun AniobViewModel.buildSummary(
  * task status so cold restart restores the task as interrupted and reconciles any uncertain
  * dispatch before continuing — without blindly replaying interrupted actions.
  */
-internal fun AniobViewModel.persistRunningMarker(
+internal class RecoveryCheckpointException(cause: android.database.SQLException) :
+    IllegalStateException("Could not persist the pre-dispatch recovery checkpoint", cause)
+
+internal suspend fun AniobViewModel.persistRunningMarker(
     task: AniobTask,
     stepIndex: Int,
     lastKnownEffect: String = "",
@@ -259,59 +262,120 @@ internal fun AniobViewModel.persistRunningMarker(
         lastKnownTaskStatus = task.status.name,
         currentStep = stepIndex,
         pendingInstructions = mergedPending,
-        executionResults = taskContext?.executionResults.orEmpty()
+        executionResults = taskContext?.executionResults.orEmpty(),
+        lastKnownEffect = recordedEffect
     )
-    runCatching {
-        app.getSharedPreferences(TASK_RECOVERY_PREFS, android.content.Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_TASK_RECOVERY_SNAPSHOT, snapshot.toJson())
-            .apply()
-    }
-    viewModelScope.launch(Dispatchers.IO) {
-        try {
-            app.database.activeTaskDao().setActiveTask(
-                com.aniob.app.db.ActiveTaskEntity(
-                    taskId = task.id,
-                    rawPrompt = task.rawPrompt,
-                    currentStep = stepIndex,
-                    lastKnownEffect = recordedEffect,
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-        } catch (e: Exception) {
-            android.util.Log.w("AniobViewModel", "Failed to update running marker in database", e)
+    val entity = com.aniob.app.db.ActiveTaskEntity(
+        taskId = task.id,
+        rawPrompt = task.rawPrompt,
+        currentStep = stepIndex,
+        lastKnownEffect = recordedEffect,
+        updatedAt = snapshot.updatedAt,
+        recoverySnapshotJson = snapshot.toJson()
+    )
+    // Dispatch is forbidden until this complete checkpoint is committed to Room.
+    try {
+        withContext(Dispatchers.IO) {
+            app.database.activeTaskDao().replaceActiveTask(entity)
         }
+    } catch (e: android.database.SQLException) {
+        throw RecoveryCheckpointException(e)
     }
+    clearLegacySnapshot()
 }
 
 private const val TASK_RECOVERY_PREFS = "aniob_task_recovery"
 private const val KEY_TASK_RECOVERY_SNAPSHOT = "snapshot_json"
+private val TASK_RECOVERY_LOCK = Any()
 
-internal fun AniobViewModel.loadPersistedRecoverySnapshot(): com.aniob.core.run.TaskRecoverySnapshot? =
+private fun AniobViewModel.readLegacyRecoverySnapshot(): Pair<String?, com.aniob.core.run.TaskRecoverySnapshot?> =
     runCatching {
-        val raw = app.getSharedPreferences(TASK_RECOVERY_PREFS, android.content.Context.MODE_PRIVATE)
-            .getString(KEY_TASK_RECOVERY_SNAPSHOT, null)
-        com.aniob.core.run.TaskRecoverySnapshot.fromJson(raw)
-    }.getOrNull()
+        synchronized(TASK_RECOVERY_LOCK) {
+            val raw = app.getSharedPreferences(TASK_RECOVERY_PREFS, android.content.Context.MODE_PRIVATE)
+                .getString(KEY_TASK_RECOVERY_SNAPSHOT, null)
+            raw to com.aniob.core.run.TaskRecoverySnapshot.fromJson(raw)
+        }
+    }.getOrNull() ?: (null to null)
 
-internal fun AniobViewModel.clearRunningMarker() {
-    runCatching {
-        app.getSharedPreferences(TASK_RECOVERY_PREFS, android.content.Context.MODE_PRIVATE)
-            .edit()
-            .remove(KEY_TASK_RECOVERY_SNAPSHOT)
-            .apply()
-    }
-    viewModelScope.launch(Dispatchers.IO) {
-        try {
-            app.database.activeTaskDao().clearActiveTasks()
-        } catch (e: Exception) {
-            android.util.Log.w("AniobViewModel", "Failed to clear active tasks from database", e)
+private fun AniobViewModel.clearLegacySnapshot(expectedRaw: String? = null, taskId: String? = null) {
+    synchronized(TASK_RECOVERY_LOCK) {
+        runCatching {
+            val prefs = app.getSharedPreferences(TASK_RECOVERY_PREFS, android.content.Context.MODE_PRIVATE)
+            val currentRaw = prefs.getString(KEY_TASK_RECOVERY_SNAPSHOT, null)
+            val current = com.aniob.core.run.TaskRecoverySnapshot.fromJson(currentRaw)
+            val rawMatches = expectedRaw == null || expectedRaw == currentRaw
+            val ownerMatches = taskId == null || taskId == current?.taskId
+            if (rawMatches && ownerMatches && currentRaw != null) {
+                prefs.edit().remove(KEY_TASK_RECOVERY_SNAPSHOT).apply()
+            }
         }
     }
 }
 
+/** Loads the Room checkpoint and imports one legacy preference snapshot if it is newer. */
+internal suspend fun AniobViewModel.loadPersistedRecoverySnapshot(): com.aniob.core.run.TaskRecoverySnapshot? =
+    withContext(Dispatchers.IO) {
+        val dao = app.database.activeTaskDao()
+        val row = dao.getActiveTask()
+        val roomSnapshot = row?.recoverySnapshotJson?.let { com.aniob.core.run.TaskRecoverySnapshot.fromJson(it) }
+            ?: row?.let {
+                com.aniob.core.run.TaskRecoverySnapshot(
+                    taskId = it.taskId,
+                    originalInstruction = it.rawPrompt,
+                    lastKnownTaskStatus = "INTERRUPTED",
+                    currentStep = it.currentStep,
+                    lastKnownEffect = it.lastKnownEffect,
+                    updatedAt = it.updatedAt
+                )
+            }
+        val (legacyRaw, legacySnapshot) = readLegacyRecoverySnapshot()
+        val selected = when {
+            roomSnapshot == null -> legacySnapshot
+            legacySnapshot == null -> roomSnapshot
+            roomSnapshot.taskId == legacySnapshot.taskId && row?.recoverySnapshotJson.isNullOrBlank() ->
+                legacySnapshot.copy(
+                    lastKnownEffect = legacySnapshot.recoveryEffect(row?.lastKnownEffect, row?.updatedAt),
+                    updatedAt = maxOf(legacySnapshot.updatedAt, row?.updatedAt ?: 0L)
+                )
+            roomSnapshot.taskId == legacySnapshot.taskId ->
+                if (legacySnapshot.updatedAt >= roomSnapshot.updatedAt) legacySnapshot else roomSnapshot
+            legacySnapshot.updatedAt >= roomSnapshot.updatedAt -> legacySnapshot
+            else -> roomSnapshot
+        }
+        if (selected != null) {
+            if (row?.taskId != selected.taskId || row?.recoverySnapshotJson.isNullOrBlank() ||
+                selected.updatedAt > (roomSnapshot?.updatedAt ?: Long.MIN_VALUE)
+            ) {
+                dao.replaceActiveTask(
+                    com.aniob.app.db.ActiveTaskEntity(
+                        taskId = selected.taskId,
+                        rawPrompt = selected.originalInstruction,
+                        currentStep = selected.currentStep,
+                        lastKnownEffect = selected.lastKnownEffect,
+                        updatedAt = selected.updatedAt,
+                        recoverySnapshotJson = selected.toJson()
+                    )
+                )
+            }
+            if (legacySnapshot != null && selected.updatedAt >= legacySnapshot.updatedAt) {
+                clearLegacySnapshot(expectedRaw = legacyRaw)
+            }
+        }
+        selected
+    }
+
+/** Clears only [taskId]'s durable record; caller awaits completion before starting a replacement task. */
+internal suspend fun AniobViewModel.clearRunningMarker(taskId: String) {
+    if (taskId.isBlank()) return
+    withContext(Dispatchers.IO) {
+        app.database.activeTaskDao().clearTask(taskId)
+        clearLegacySnapshot(taskId = taskId)
+    }
+}
+
 internal fun AniobViewModel.updateToIdle(transform: (AniobUiState) -> AniobUiState = { it }) {
-    clearRunningMarker()
+    // UI idleness is not proof that a persisted run completed. Owners clear their own marker only
+    // after a terminal result is recorded; an interruption (for example accessibility loss) must retain it.
     AniobAccessibilityService.isTaskActive = false
     if (!terminationStage.isTerminated) {
         runCatching {
@@ -341,7 +405,6 @@ fun AniobViewModel.continueInterruptedTask() {
     if (_uiState.value.isRunning) return
     val summary = _uiState.value.interruptedSummary ?: return
     val snapshot = pendingInterruptedSnapshot
-    pendingInterruptedSnapshot = null
     val liveScreen = AniobAccessibilityService.instance?.captureCurrentScreenState()
     val continuationPrompt = if (snapshot != null) {
         val restored = snapshot.restoreAsInterrupted(liveScreen)
@@ -374,22 +437,70 @@ fun AniobViewModel.continueInterruptedTask() {
         )
         report.continuationPrompt()
     }
-    clearRunningMarker()
-    _uiState.update {
-        it.copy(
-            interruptedSummary = null,
-            statusMessage = "Continuing the interrupted task — checking the screen first"
-        )
+    val taskIdToClear = snapshot?.taskId ?: _uiState.value.activeTask?.id
+    _uiState.update { it.copy(isRunning = true, statusMessage = "Preparing safe continuation…") }
+    viewModelScope.launch {
+        var submitted = false
+        try {
+            val ownerConversationId = taskIdToClear?.let { id ->
+                withContext(Dispatchers.IO) { app.database.conversationJournalDao().task(id)?.conversationId }
+            }
+            if (snapshot != null && ownerConversationId.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        isRunning = false,
+                        statusMessage = "The original chat for this interrupted task could not be confirmed. Nothing was continued."
+                    )
+                }
+                return@launch
+            }
+            val restoredMessages = if (!ownerConversationId.isNullOrBlank() && ownerConversationId != conversationId) {
+                withContext(Dispatchers.IO) {
+                    requireNotNull(conversationStore.find(ownerConversationId)) { "Original chat no longer exists" }
+                    savedConversationMessages(ownerConversationId)
+                }
+            } else null
+            if (!taskIdToClear.isNullOrBlank()) clearRunningMarker(taskIdToClear)
+            pendingInterruptedSnapshot = null
+            if (!ownerConversationId.isNullOrBlank() && ownerConversationId != conversationId) {
+                setActiveConversation(ownerConversationId)
+            }
+            _uiState.update {
+                it.copy(
+                    isRunning = false,
+                    interruptedSummary = null,
+                    chatMessages = restoredMessages ?: it.chatMessages,
+                    statusMessage = "Continuing the interrupted task — checking the screen first"
+                )
+            }
+            app.eventLogger.info("AniobViewModel", "User started a safe continuation of an interrupted task")
+            submitTask(continuationPrompt)
+            submitted = true
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            _uiState.update { it.copy(isRunning = false) }
+            throw cancelled
+        } catch (_: android.database.SQLException) {
+            _uiState.update {
+                it.copy(isRunning = false, statusMessage = "Recovery could not be saved. The task was not continued.")
+            }
+        } catch (_: IllegalArgumentException) {
+            _uiState.update {
+                it.copy(isRunning = false, statusMessage = "The original chat is unavailable. The task was not continued.")
+            }
+        } finally {
+            if (!submitted) _uiState.update { it.copy(isRunning = false) }
+        }
     }
-    app.eventLogger.info("AniobViewModel", "User started a safe continuation of an interrupted task")
-    submitTask(continuationPrompt)
 }
 
 /** Dismisses the interrupted card without continuing: the marker is cleared too, so it cannot return. */
 fun AniobViewModel.dismissInterruptedTask() {
+    val interruptedTaskId = pendingInterruptedSnapshot?.taskId ?: _uiState.value.activeTask?.id
     pendingInterruptedSnapshot = null
-    clearRunningMarker()
     _uiState.update { it.copy(interruptedSummary = null) }
+    if (!interruptedTaskId.isNullOrBlank()) {
+        viewModelScope.launch { clearRunningMarker(interruptedTaskId) }
+    }
 }
 
 /** Reads the persisted marker on cold start and surfaces it as an Interrupted card. */
@@ -445,10 +556,27 @@ internal fun AniobViewModel.restoreInterruptedSummary() {
 
         if (interrupted != null) return@launch
 
-        val persistedSnapshot = loadPersistedRecoverySnapshot()
-        val marker = try {
+        val snapshotCandidate = loadPersistedRecoverySnapshot()
+        val databaseMarker = try {
             app.database.activeTaskDao().getActiveTask()
         } catch (_: Exception) { null }
+        // Room may still contain the previous task while its replacement write is queued. Select
+        // the newer record as the owner and never combine one task's prompt with another's effect.
+        val snapshotIsCurrent = snapshotCandidate != null &&
+            (databaseMarker == null || snapshotCandidate.updatedAt >= databaseMarker.updatedAt)
+        val persistedSnapshot = when {
+            snapshotCandidate == null -> null
+            databaseMarker == null -> snapshotCandidate
+            snapshotCandidate.taskId == databaseMarker.taskId -> snapshotCandidate
+            snapshotIsCurrent -> snapshotCandidate
+            else -> null
+        }
+        val marker = when {
+            databaseMarker == null -> null
+            persistedSnapshot == null -> databaseMarker
+            persistedSnapshot.taskId == databaseMarker.taskId -> databaseMarker
+            else -> null
+        }
         if (marker == null && persistedSnapshot == null) return@launch
 
         val recoveredTaskId = marker?.taskId ?: persistedSnapshot?.taskId.orEmpty()
@@ -466,7 +594,8 @@ internal fun AniobViewModel.restoreInterruptedSummary() {
             taskId = recoveredTaskId,
             prompt = prompt,
             step = step,
-            lastKnownEffect = marker?.lastKnownEffect.orEmpty()
+            lastKnownEffect = persistedSnapshot?.recoveryEffect(marker?.lastKnownEffect, marker?.updatedAt)
+                ?: marker?.lastKnownEffect.orEmpty()
         )
         val snapshotVerified = persistedSnapshot?.executionResults
             ?.filter { it.status == ExecutionOutcomeStatus.VERIFIED }
@@ -498,7 +627,7 @@ internal fun AniobViewModel.restoreInterruptedSummary() {
             },
             reason = report.reason()
         )
-        clearRunningMarker()
+        // Keep the durable marker until the user explicitly continues or dismisses this recovery card.
         kotlinx.coroutines.withContext(Dispatchers.Main) {
             if (_uiState.value.isRunning) {
                 _uiState.update { it.copy(interruptedSummary = summary) }

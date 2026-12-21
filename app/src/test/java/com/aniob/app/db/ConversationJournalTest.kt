@@ -47,6 +47,29 @@ class ConversationJournalTest {
      * with a reason that promises nothing, and once recorded it is not offered again (so a restart
      * loop cannot re-report, and nothing is re-executed for it).
      */
+    @Test fun terminalOutcomeAndConversationJournalCommitTogether() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Application>(), AniobDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val journal = ConversationJournalStore(db)
+            journal.begin(ConversationTaskEntity("t_terminal", "chat", "Open Settings", 1))
+            val sealed = com.aniob.core.outcome.SealedOutcome.verified(
+                "Settings opened",
+                listOf(com.aniob.core.outcome.EvidenceRef(
+                    com.aniob.core.outcome.EvidenceRef.Origin.SCREEN_OBSERVATION,
+                    "foreground_package",
+                    "com.android.settings"
+                ))
+            )
+
+            journal.finishWithOutcome("t_terminal", sealed)
+
+            assertEquals("VERIFIED", db.conversationJournalDao().task("t_terminal")!!.outcome)
+            assertEquals("completed", ConversationStore(db.conversationDao()).find("chat")!!.status)
+            assertEquals(sealed.outcome, OutcomeStore(db.taskOutcomeDao()).read("t_terminal")!!.outcome)
+        } finally { db.close() }
+    }
+
     @Test fun interruptedRecoveryIsHonestAndNeverReopensTheTask() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Application>(), AniobDatabase::class.java)
             .allowMainThreadQueries().build()

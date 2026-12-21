@@ -91,6 +91,13 @@ interface ActiveTaskDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun setActiveTask(task: ActiveTaskEntity)
 
+    /** There is one active automation task; replace its checkpoint atomically rather than accumulating stale rows. */
+    @Transaction
+    suspend fun replaceActiveTask(task: ActiveTaskEntity) {
+        clearActiveTasks()
+        setActiveTask(task)
+    }
+
     @Query("DELETE FROM active_tasks")
     suspend fun clearActiveTasks()
 
