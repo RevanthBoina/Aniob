@@ -1,7 +1,8 @@
-# AIM: Aniob Intelligence & Architecture Master Specification (Source of Truth)
+# AIM: Aniob Intelligence & Architecture Master Specification (Historical)
 
-> **Document Status**: Canonical Source of Truth.  
-> If any other file, prompt, or code conflicts with this document, **AIM.md wins**.
+> **Document Status**: Historical implementation plan; not authoritative for the current repository.
+> This document predates the present module layout and may contain outdated assumptions. For current
+> architecture and build rules, follow the repository-root `AGENTS.md`, current code and tests.
 
 ---
 
@@ -28,7 +29,7 @@ It empowers users to control and automate any Android application through natura
 ```
 android-agent/
 ├── docs/
-│   └── AIM.md                           <- This canonical specification
+│   └── AIM.md                           <- Historical specification (not current authority)
 ├── configs/
 │   ├── providers.yaml                  <- Provider configs (Omniroute, Ollama, Local)
 │   ├── agent.yaml                      <- Agent runtime settings, thresholds & timeouts

@@ -29,6 +29,33 @@ import com.aniob.app.ui.AniobUiState
 import com.aniob.app.ui.theme.AniobTheme
 import com.aniob.core.domain.AniobAction
 import com.aniob.core.domain.AniobStepRecord
+import com.aniob.core.auth.AniobSecretRedactor
+
+internal fun trackerStepDiagnosticJson(
+    stepIndex: Int,
+    action: String,
+    success: Boolean,
+    latencyMs: Long,
+    failure: String?
+): String {
+    fun quote(value: String): String = buildString {
+        append('"')
+        value.forEach { char ->
+            when (char) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (char.code < 0x20) append("\\u%04x".format(char.code)) else append(char)
+            }
+        }
+        append('"')
+    }
+    val safeAction = AniobSecretRedactor.redact(action)
+    val safeFailure = AniobSecretRedactor.redact(failure ?: "none")
+    return "{\"step\":$stepIndex,\"action\":${quote(safeAction)},\"success\":$success,\"latencyMs\":$latencyMs,\"failure\":${quote(safeFailure)}}"
+}
 
 /**
  * Expert Tracker Sheet / Screen (AIM Phase 1.3).
@@ -167,9 +194,13 @@ fun AniobTrackerScreen(
                         step = step,
                         autoExpand = !step.verifiedSuccess,
                         onCopyJson = {
-                            val escapedAction = step.action.toolName.replace("\\", "\\\\").replace("\"", "\\\"")
-                            val escapedFailure = (step.failureReason ?: "none").replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
-                            val json = """{"step":${step.stepIndex},"action":"$escapedAction","success":${step.verifiedSuccess},"latencyMs":${step.latencyMs},"failure":"$escapedFailure"}"""
+                            val json = trackerStepDiagnosticJson(
+                                stepIndex = step.stepIndex,
+                                action = step.action.toolName,
+                                success = step.verifiedSuccess,
+                                latencyMs = step.latencyMs,
+                                failure = step.failureReason
+                            )
                             clipboardManager.setText(AnnotatedString(json))
                             Toast.makeText(context, "Copied step JSON to clipboard", Toast.LENGTH_SHORT).show()
                         }

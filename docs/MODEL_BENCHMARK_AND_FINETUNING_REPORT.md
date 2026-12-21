@@ -2,7 +2,7 @@
 
 **Author**: Aniob Engineering Engine  
 **Status**: Completed  
-**Conformance**: Strictly conforms to `AIM.md` and `AGENTS.md`  
+**Conformance**: Treats root `AGENTS.md` as current engineering guidance; the legacy `AIM.md` is historical.
 
 ---
 

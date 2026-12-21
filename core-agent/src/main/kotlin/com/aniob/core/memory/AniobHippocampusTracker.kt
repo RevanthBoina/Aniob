@@ -85,7 +85,8 @@ class AniobHippocampusTracker(
      * `learned_*` Skill Format v2.1 YAML and registers a playbook in the long-term store.
      *
      * Returns the emitted skill name, or null when consolidation is refused (empty episode,
-     * any unverified step, or canary-injection text in an action slot).
+     * any unverified step, user attestation without independent verification, or canary-injection
+     * text in an action slot).
      */
     @Synchronized
     fun consolidateOnSuccess(
@@ -97,7 +98,10 @@ class AniobHippocampusTracker(
         elapsedMs: Long,
         userAttested: Boolean = false
     ): String? {
-        if (steps.isEmpty() || (!userAttested && steps.any { !it.verified })) return null
+        if (userAttested || steps.isEmpty() || steps.any { !it.verified }) return null
+        // Raw typed text is not retained in reusable skill files without an explicit parameter
+        // binding/consent contract; it may contain private or consequential payloads.
+        if (steps.any { it.action is AniobAction.InputText }) return null
         if (hasCanaryText()) return null
 
         val slug = prompt.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(24)

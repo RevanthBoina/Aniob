@@ -12,7 +12,9 @@ import com.aniob.core.domain.TaskContext
 import com.aniob.core.tools.AniobReplayEngine
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -96,6 +98,50 @@ class AniobLearningPipelineTest {
         pipeline.onTaskSuccess(ctx, emptyList())
         val found = replayEngine.findTrajectory("some cancelled task")
         assertEquals("Rehearsal must be empty after onTaskEnd", null, found)
+    }
+
+    @Test
+    fun typedPayloadIsNotPersistedIntoAutomaticReplay() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<AniobApplication>()
+        val replayEngine = AniobReplayEngine()
+        val pipeline = AniobLearningPipelineImpl(database = app.database, replayEngine = replayEngine)
+        val ctx = TaskContext(
+            instruction = "Send a private message",
+            taskId = "private_text_task",
+            successCriteria = SuccessCriteria(mustContainText = listOf("Sent"))
+        )
+        val action = AniobAction.InputText(SemanticTarget.SomIndex(2), text = "private message body")
+        pipeline.onVerifiedStep(ctx, action, sampleScreen("Message"))
+
+        pipeline.onTaskSuccess(ctx, listOf(action))
+
+        assertNull(replayEngine.findTrajectory("send a private message"))
+        assertNull(app.database.appKnowledgeBaseDao().findBySignature("send a private message"))
+    }
+
+    @Test
+    fun userAttestationIsStoredSeparatelyAndNeverEntersAutomaticReplay() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<AniobApplication>()
+        val replayEngine = AniobReplayEngine()
+        val pipeline = AniobLearningPipelineImpl(database = app.database, replayEngine = replayEngine)
+        val taskId = "user_attested_task"
+        val ctx = TaskContext(
+            instruction = "Send a test message",
+            taskId = taskId,
+            successCriteria = SuccessCriteria(mustContainText = listOf("Sent"))
+        )
+        val action = AniobAction.InputText(SemanticTarget.SomIndex(2), text = "private message body")
+
+        pipeline.onUserAttestedTask(ctx, listOf(action))
+
+        assertNull(replayEngine.findTrajectory("send a test message"))
+        val attested = app.database.appKnowledgeBaseDao().findBySignature("user_attested:$taskId")
+        assertEquals("USER_ATTESTED", attested?.kind)
+        assertFalse(attested?.taskSignature?.contains("Send a test message", ignoreCase = true) == true)
+        assertEquals("USER_ATTESTATION", attested?.reviewState)
+        assertTrue(attested?.artifactJson?.contains("USER_ATTESTATION") == true)
+        assertFalse(attested?.artifactJson?.contains("private message body") == true)
+        assertTrue(attested?.macroStepsJson.isNullOrEmpty())
     }
 
     @Test
