@@ -98,6 +98,36 @@ class AskPolicyTest {
     }
 
     @Test
+    fun notificationButtonPressAsksAtBalancedAndEscalatesByTitle() {
+        // A notification button is an arbitrary commit point: SEND by default…
+        val archive = AniobAction.DeviceControl(
+            command = DeviceCommand.NOTIFICATION_ACTION,
+            args = mapOf("title" to "Archive")
+        )
+        assertEquals(AskCategory.SEND, AskPolicy.category(archive, null))
+        val balanced = evaluateAt(AskLevel.BALANCED, archive)
+        assertTrue(balanced.isAllowed)
+        assertTrue("BALANCED must confirm a notification button press", balanced.requiresConfirmation)
+
+        // …and the hard categories always ask, even at OFF, when the title says so.
+        val delete = AniobAction.DeviceControl(
+            command = DeviceCommand.NOTIFICATION_ACTION,
+            args = mapOf("title" to "Delete")
+        )
+        assertEquals(AskCategory.DELETE, AskPolicy.category(delete, null))
+        val offDelete = evaluateAt(AskLevel.OFF, delete)
+        assertTrue(offDelete.requiresConfirmation)
+        assertEquals("HIGH", offDelete.riskTier)
+
+        val pay = AniobAction.DeviceControl(
+            command = DeviceCommand.NOTIFICATION_ACTION,
+            args = mapOf("title" to "Pay now")
+        )
+        assertEquals(AskCategory.MONEY, AskPolicy.category(pay, null))
+        assertTrue(evaluateAt(AskLevel.OFF, pay).requiresConfirmation)
+    }
+
+    @Test
     fun `task start produces no chat narration`() {
         // Decisions stay; narration is gone. AskPolicy must not expose any API whose
         // purpose is building a task-start "heads-up" transcript string.

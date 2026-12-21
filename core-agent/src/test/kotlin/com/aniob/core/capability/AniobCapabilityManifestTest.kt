@@ -11,10 +11,21 @@ import org.junit.Test
 
 class AniobCapabilityManifestTest {
 
+    /** Every capability probed available — the state the size/advertising tests are about. */
+    private fun allOn() = AniobCapabilityManifest.DeviceState(
+        accessibility = true,
+        notificationAccess = true,
+        callPhone = true,
+        contacts = true,
+        location = true,
+        allFilesAccess = true,
+        dndAccess = true
+    )
+
     @Test
     fun everyCommandIsAdvertisedInBothSizes() {
-        val full = AniobCapabilityManifest.render(compact = false)
-        val compact = AniobCapabilityManifest.render(compact = true)
+        val full = AniobCapabilityManifest.render(state = allOn(), compact = false)
+        val compact = AniobCapabilityManifest.render(state = allOn(), compact = true)
         DeviceCommand.entries.forEach { c ->
             assertTrue("${c.wire} missing from full manifest", full.contains(c.wire))
             assertTrue("${c.wire} missing from compact manifest", compact.contains(c.wire))
@@ -23,7 +34,7 @@ class AniobCapabilityManifestTest {
 
     @Test
     fun theManifestForbidsRefusalsAndPrefersTheFastRoute() {
-        val text = AniobCapabilityManifest.render()
+        val text = AniobCapabilityManifest.render(state = allOn())
         assertTrue(text.contains("NEVER say you cannot operate the phone"))
         assertTrue(text.contains("DEVICE_CONTROL"))
         assertTrue(text.contains("FAIL naming that exact setting"))
@@ -31,10 +42,28 @@ class AniobCapabilityManifestTest {
 
     @Test
     fun compactIsMuchSmallerThanFull() {
-        val full = AniobCapabilityManifest.render(compact = false).length
-        val compact = AniobCapabilityManifest.render(compact = true).length
+        val full = AniobCapabilityManifest.render(state = allOn(), compact = false).length
+        val compact = AniobCapabilityManifest.render(state = allOn(), compact = true).length
         assertTrue("compact=$compact full=$full", compact < full * 0.7)
         assertTrue("compact manifest should stay small for 3B models: $compact", compact < 3600)
+    }
+
+    @Test
+    fun unknownCapabilityStateDefaultsToUnavailable() {
+        // Fail-closed: a caller that forgot to probe must not be told everything is granted.
+        val unknown = AniobCapabilityManifest.DeviceState()
+        assertFalse(unknown.accessibility)
+        assertFalse(unknown.notificationAccess)
+        assertFalse(unknown.callPhone)
+        assertFalse(unknown.contacts)
+        assertFalse(unknown.allFilesAccess)
+        assertNotNull(AniobCapabilityManifest.blockedReason(DeviceCommand.SCREENSHOT, unknown))
+        assertNotNull(AniobCapabilityManifest.blockedReason(DeviceCommand.OTP_COPY, unknown))
+        assertNotNull(AniobCapabilityManifest.blockedReason(DeviceCommand.CALL, unknown))
+        assertNull(AniobCapabilityManifest.blockedReason(DeviceCommand.TORCH_ON, unknown))
+        assertFalse(AniobCapabilityManifest.availableCommands(unknown).contains(DeviceCommand.CALL))
+        assertTrue(AniobCapabilityManifest.availableCommands(unknown).contains(DeviceCommand.TORCH_ON))
+        assertTrue(AniobCapabilityManifest.render().contains("Live status"))
     }
 
     @Test
@@ -47,7 +76,7 @@ class AniobCapabilityManifestTest {
         assertNotNull(AniobCapabilityManifest.blockedReason(DeviceCommand.OTP_COPY, state))
         assertNotNull(AniobCapabilityManifest.blockedReason(DeviceCommand.SCREENSHOT, state))
         assertNull(AniobCapabilityManifest.blockedReason(DeviceCommand.TORCH_ON, state))
-        assertFalse(AniobCapabilityManifest.render().contains("Live status"))
+        assertFalse(AniobCapabilityManifest.render(state = allOn()).contains("Live status"))
     }
 
     @Test

@@ -3,9 +3,11 @@ package com.aniob.core.device
 import com.aniob.core.domain.AniobAction
 import com.aniob.core.domain.AniobActionSchema
 import com.aniob.core.domain.DeviceCommand
+import com.aniob.core.domain.DeviceRisk
 import com.aniob.core.execution.AniobActionExecutor
 import com.aniob.core.execution.DispatchCommand
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -95,5 +97,37 @@ class DeviceControlSchemaTest {
     @Test
     fun schemaTextAdvertisesTheTool() {
         assertTrue(AniobActionSchema.ACTION_JSON_SCHEMA.contains("DEVICE_CONTROL"))
+    }
+
+    @Test
+    fun boxTargetsAreRejectedAtTheModelBoundary() {
+        // A box target carries no x/y key, so it used to slip past the coordinate-field check
+        // and let a model name pixels. The kind alone must refuse it, in both parsers.
+        try {
+            parseBurstOrSingle("""{"tool":"TAP","target":{"kind":"box","left":10,"top":20,"right":110,"bottom":60}}""")
+            fail("expected a schema error for a box target")
+        } catch (e: AniobActionSchema.ActionSchemaException) {
+            assertTrue(e.message!!.contains("coord"))
+        }
+        assertNullBurst("""{"thought":"t","actions":[{"type":"tap","target":{"kind":"box","left":1,"top":2,"right":3,"bottom":4}},{"type":"back"}]}""")
+        assertNullBurst("""{"thought":"t","actions":[{"type":"tap","target":{"kind":"coord","x":100,"y":200}},{"type":"back"}]}""")
+    }
+
+    @Test
+    fun notificationActionAsksBeforePressingTheButton() {
+        // A notification button is an arbitrary app-provided commit point (send/call/delete/pay).
+        assertEquals(DeviceRisk.CONFIRM, DeviceCommand.NOTIFICATION_ACTION.risk)
+        assertTrue(DeviceCommand.NOTIFICATION_ACTION.reachesOutside)
+        // Draft-opening message commands stay LOW: they do not send (completesOnDispatch=false),
+        // and the honest summary must not claim they tap Send themselves.
+        assertEquals(DeviceRisk.LOW, DeviceCommand.MESSAGE_WHATSAPP.risk)
+        assertFalse(DeviceCommand.MESSAGE_WHATSAPP.completesOnDispatch)
+        assertFalse(DeviceCommand.MESSAGE_WHATSAPP.summary.contains("then tap Send"))
+    }
+
+    private fun parseBurstOrSingle(json: String): AniobAction = AniobActionSchema.parseActionJson(json)
+
+    private fun assertNullBurst(json: String) {
+        assertEquals(null, AniobActionSchema.parseActionBurstOrNull(json))
     }
 }

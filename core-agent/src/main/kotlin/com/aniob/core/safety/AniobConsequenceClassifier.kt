@@ -62,6 +62,10 @@ object AniobConsequenceClassifier {
                 when (device.command) {
                     com.aniob.core.domain.DeviceCommand.CALL -> "place a call"
                     com.aniob.core.domain.DeviceCommand.NOTIFICATION_REPLY -> "send a reply"
+                    // The button title is the commit point; its words (Delete, Pay, Call…)
+                    // classify the consequence exactly like a tapped button label would.
+                    com.aniob.core.domain.DeviceCommand.NOTIFICATION_ACTION ->
+                        "notification button ${device.args["title"].orEmpty()}"
                     else -> null
                 }
             }

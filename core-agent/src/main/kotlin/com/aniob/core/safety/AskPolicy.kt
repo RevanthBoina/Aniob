@@ -61,6 +61,17 @@ object AskPolicy {
                 com.aniob.core.domain.DeviceCommand.CALL -> return AskCategory.SEND
                 com.aniob.core.domain.DeviceCommand.NOTIFICATION_REPLY ->
                     return if (explicitSecret) AskCategory.SECRET else AskCategory.SEND
+                // A notification button is an arbitrary app-provided commit point: its title may
+                // send, call, delete or pay, so it is a SEND by default and escalates by title.
+                com.aniob.core.domain.DeviceCommand.NOTIFICATION_ACTION -> {
+                    val title = action.args["title"].orEmpty()
+                    return when {
+                        secretPattern.containsMatchIn(title) -> AskCategory.SECRET
+                        deletePattern.containsMatchIn(title) -> AskCategory.DELETE
+                        moneyPattern.containsMatchIn(title) -> AskCategory.MONEY
+                        else -> AskCategory.SEND
+                    }
+                }
                 com.aniob.core.domain.DeviceCommand.MESSAGE_SMS,
                 com.aniob.core.domain.DeviceCommand.MESSAGE_TELEGRAM,
                 com.aniob.core.domain.DeviceCommand.MESSAGE_WHATSAPP ->
