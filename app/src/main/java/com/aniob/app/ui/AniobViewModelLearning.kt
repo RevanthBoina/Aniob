@@ -54,6 +54,9 @@ internal fun AniobViewModel.persistRememberTransitions(
 ) {
     if (transitions.isEmpty()) return
     if (!mode.rememberReplay) return
+    // Do not keep a partial route from a run that included typed user payload: a later cache hit
+    // could otherwise replay only its trailing actions without the intended text/input state.
+    if (transitions.any { it.action is AniobAction.InputText }) return
 
     // Drop undone transitions (e.g. BACK key) to keep minimal path (F-1)
     val pruned = mutableListOf<RememberTransition>()
@@ -439,15 +442,9 @@ fun AniobViewModel.onOutcomeDecision(decision: UserDecision) {
                     successCriteria = snapshot.criteria ?: SuccessCriteria(), taskId = taskId,
                     lastScreenState = snapshot.screen), snapshot.actions)
             } }
-            launch { runCatching { persistRememberTransitions(snapshot.mode, snapshot.prompt, snapshot.transitions) } }
-            launch { runCatching {
-                if (snapshot.mode.skillsEnabled) {
-                    val name = hippocampusTracker.consolidateEpisode(snapshot.taskId, snapshot.prompt,
-                        snapshot.episode, userAttested = true)
-                    if (name != null) semanticSkillMatcher.loadAndIndexSingleSkill(File(
-                        File(app.getExternalFilesDir(null) ?: app.filesDir, "skill_library/skills"), "$name.yaml"))
-                }
-            } }
+            // A user's attestation is retained as a separately labelled example above, but is not
+            // independent verification and must not seed automatic replay or an active skill.
+            launch { runCatching { learningPipeline.endTask(taskId) } }
         }
     }
 }
@@ -459,10 +456,11 @@ internal fun AniobViewModel.buildGrillLlmClient(): AniobPromptGrillMeClient? {
         return null
     }
     return AniobPromptGrillMeClient(systemPrompt = systemPrompt) { system, user ->
-        // Never send the request to the cloud in local-only mode or without a configured gateway.
+        // Respect the user's selected cloud destination for this auxiliary request too. Never
+        // route an account-selected prompt to OmniRoute, or send it in local-only mode.
         if (!isCloudConfigured() || _uiState.value.autoRouterMode.lowercase() == "local-only") null
         else try {
-            getOmniRouteProvider(sessionId = "grill").generate(user, system)
+            getCloudProvider(sessionId = "grill").generate(user, system)
         } catch (e: java.io.IOException) {
             null
         }

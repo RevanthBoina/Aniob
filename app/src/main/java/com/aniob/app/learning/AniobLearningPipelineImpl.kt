@@ -59,7 +59,9 @@ class AniobLearningPipelineImpl(
         val signature = ctx.instruction.lowercase()
         val points = rehearsal.remove(key)?.toList().orEmpty()
         rehearsal.remove(key.lowercase())
-        if (points.isEmpty()) return
+        // Text-entry payloads can contain names, messages, addresses or credentials. Until the
+        // memory layer has a proven parameterization contract, never persist this run for replay.
+        if (points.isEmpty() || points.any { it.action is AniobAction.InputText }) return
 
         // Invariant: Unverified outcomes cannot enter success-only learning.
         if (ctx.successCriteria == null || !ctx.successCriteria.hasObservableCheck) {
@@ -107,12 +109,15 @@ class AniobLearningPipelineImpl(
         // an existing machine-verified macro. It remains reviewable user-attested knowledge.
         kotlinx.coroutines.runBlocking {
             database.appKnowledgeBaseDao().saveMacro(AppKnowledgeBaseEntity(
-                taskSignature = ctx.instruction.lowercase() + "#user_attested",
+                taskSignature = "user_attested:${ctx.taskId}",
                 packageName = ctx.lastScreenState?.packageName.orEmpty(), macroStepsJson = "",
                 successCount = 0, kind = "USER_ATTESTED", reviewState = "USER_ATTESTATION",
                 artifactJson = com.aniob.core.auth.AniobAuthJson.toJson(linkedMapOf(
                     "provenance" to "USER_ATTESTATION", "taskId" to ctx.taskId,
-                    "actions" to trajectory.map { com.aniob.core.domain.AniobActionSchema.toActionJson(it) }
+                    // User-entered text can include private payloads; this example is review-only,
+                    // so retain the action sequence without serializing literal typed values.
+                    "actions" to trajectory.filterNot { it is AniobAction.InputText }
+                        .map { com.aniob.core.domain.AniobActionSchema.toActionJson(it) }
                 ))
             ))
         }

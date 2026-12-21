@@ -78,20 +78,35 @@ fun AniobViewModel.getInstalledModelName(): String? {
     return AniobModelDownloader.ALL_MODELS.find { it.id == id }?.name ?: id
 }
 
-/** Human-readable active brain summary for the top-bar chip. */
+internal fun cloudSelectionLabel(
+    selection: com.aniob.core.auth.AniobCloudSelection,
+    model: String
+): String = when (selection) {
+    is com.aniob.core.auth.AniobCloudSelection.Use -> when (selection.source) {
+        com.aniob.core.auth.AniobCloudSource.ACCOUNT -> "Account ($model)"
+        com.aniob.core.auth.AniobCloudSource.OMNIROUTE -> "Cloud ($model)"
+    }
+    is com.aniob.core.auth.AniobCloudSelection.Unavailable -> "Cloud unavailable: ${selection.reason}"
+}
+
+/** Human-readable active brain summary, based on the same source selector used for actual routing. */
 fun AniobViewModel.getActiveBrainLabel(): String {
     val installed = getInstalledModelName()
-    val useAccount = cloudSource() == com.aniob.core.auth.AniobCloudSource.ACCOUNT
-    val hasCloud = if (useAccount) app.accountAuth.isSignedIn else _uiState.value.omnirouteApiKey.isNotBlank()
-    val cloudModel = if (useAccount) app.accountAuth.model else _uiState.value.omnirouteModel.ifBlank { "auto" }
-    val mode = _uiState.value.autoRouterMode.lowercase()
-    return when {
-        mode == "cloud-only" -> if (hasCloud) "Cloud ($cloudModel)" else "Add Cloud Key"
-        mode == "local-only" -> installed ?: "No model"
-        installed != null && hasCloud -> "$installed + Cloud"
-        installed != null -> installed
-        hasCloud -> "Cloud ($cloudModel)"
-        else -> "No model"
+    val selection = cloudSelection()
+    val cloudReady = selection is com.aniob.core.auth.AniobCloudSelection.Use
+    val account = selection is com.aniob.core.auth.AniobCloudSelection.Use &&
+        selection.source == com.aniob.core.auth.AniobCloudSource.ACCOUNT
+    val cloudModel = if (account) app.accountAuth.model else _uiState.value.omnirouteModel.ifBlank { "auto" }
+    val cloudLabel = cloudSelectionLabel(selection, cloudModel)
+    return when (_uiState.value.autoRouterMode.lowercase()) {
+        "cloud-only" -> if (cloudReady) cloudLabel else "Cloud unavailable"
+        "local-only" -> installed ?: "No model"
+        else -> when {
+            installed != null && cloudReady -> "$installed + $cloudLabel"
+            installed != null -> installed
+            cloudReady -> cloudLabel
+            else -> "No model"
+        }
     }
 }
 
@@ -102,19 +117,17 @@ internal fun AniobViewModel.recommendedModelSizeGb(modelId: String): Int =
 /** Richer routing rationale for the "Why this model?" dialog. */
 fun AniobViewModel.getModelChoiceReason(): String {
     val installed = getInstalledModelName() ?: "none installed"
-    val hasCloud = _uiState.value.omnirouteApiKey.isNotBlank()
-    val cloudDesc = if (hasCloud) {
-        val gw = _uiState.value.omnirouteBaseUrl.ifBlank { "auto-gateway" }
-        "active (model '${_uiState.value.omnirouteModel.ifBlank { "auto" }}' via $gw)"
-    } else {
-        "not configured"
-    }
+    val selection = cloudSelection()
+    val account = selection is com.aniob.core.auth.AniobCloudSelection.Use &&
+        selection.source == com.aniob.core.auth.AniobCloudSource.ACCOUNT
+    val cloudModel = if (account) app.accountAuth.model else _uiState.value.omnirouteModel.ifBlank { "auto" }
+    val cloudDesc = cloudSelectionLabel(selection, cloudModel)
     val telemetry = AniobDeviceTelemetry.getRealState(app)
     val batteryToken = if (telemetry.isCharging) "charging" else "on battery ${telemetry.batteryPercent}%"
     val mode = _uiState.value.autoRouterMode
-    val decision = _uiState.value.lastRoutingReason
+    val decision = _uiState.value.lastRoutingReason.ifBlank { "No task routing decision recorded yet" }
     return "Battery $batteryToken. Mode '$mode' selected '$installed' " +
-        "(local ${telemetry.totalRamGb}GB RAM device; Cloud API: $cloudDesc). " +
+        "(local ${telemetry.totalRamGb}GB RAM device; selected source: $cloudDesc). " +
         "Last decision: $decision"
 }
 

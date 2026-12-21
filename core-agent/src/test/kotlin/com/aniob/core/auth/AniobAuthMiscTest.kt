@@ -19,6 +19,17 @@ class AniobAuthMiscTest {
         assertEquals("plain text stays", AniobSecretRedactor.redact("plain text stays"))
     }
 
+    @Test fun `redactor masks common key assignments api keys and otp`() {
+        val raw = "apiKey=my-private-key-123 password=hunter2 pin=1234 sk-ant-api03-abcdefghijklmnop"
+        val safe = AniobSecretRedactor.redact(raw)
+        listOf("my-private-key-123", "hunter2", "1234", "sk-ant-api03-abcdefghijklmnop").forEach {
+            assertFalse("secret leaked: $safe", safe.contains(it))
+        }
+        assertTrue(safe.contains("apiKey=[REDACTED]"))
+        assertTrue(safe.contains("password=[REDACTED]"))
+        assertTrue(safe.contains("pin=[REDACTED]"))
+    }
+
     @Test fun `config validation fails closed`() {
         val ok = AniobAuthFixtures.config
         assertTrue(ok.isUsable)

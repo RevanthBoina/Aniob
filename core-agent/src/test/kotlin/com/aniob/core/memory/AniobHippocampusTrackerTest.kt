@@ -80,16 +80,7 @@ class AniobHippocampusTrackerTest {
     }
 
     @Test
-    fun `input text yields medium risk tier and confirm yields high`() {
-        val tracker = AniobHippocampusTracker(skillsDir = skillsDir)
-        tracker.beginTask("t2", "Send a message")
-        tracker.recordStep(step(1, AniobAction.InputText(SemanticTarget.SomIndex(3), text = "Hello there")))
-        tracker.recordStep(step(2, AniobAction.Finish()))
-
-        tracker.consolidateOnSuccess("t2", "Send a message", 2, 2, 0, 500)
-        val medium = skillsDir.listFiles()!!.first { it.name.startsWith("learned_") }.readText()
-        assertEquals("MEDIUM", AniobSkillEngine().parseYaml(medium).riskTier.removeSurrounding("\""))
-
+    fun `confirm step yields high risk tier`() {
         val highDir = tmp.newFolder("skillsHigh")
         val trackerHigh = AniobHippocampusTracker(skillsDir = highDir)
         trackerHigh.beginTask("t3", "Send money")
@@ -112,6 +103,36 @@ class AniobHippocampusTrackerTest {
 
         tracker.onFailure()
         assertTrue("Pruned episode has no steps", tracker.getSteps().isEmpty())
+    }
+
+    @Test
+    fun `user attestation cannot create an active replay skill`() {
+        val tracker = AniobHippocampusTracker(skillsDir = skillsDir)
+        tracker.beginTask("attested", "Send a message")
+        tracker.recordStep(step(1, AniobAction.InputText(SemanticTarget.SomIndex(2), text = "hello")))
+
+        val refused = tracker.consolidateOnSuccess(
+            taskId = "attested",
+            prompt = "Send a message",
+            screenReads = 1,
+            actions = 1,
+            escalations = 0,
+            elapsedMs = 100,
+            userAttested = true
+        )
+
+        assertNull("User confirmation is not independent verification", refused)
+        assertTrue("No active skill should be generated from an attestation", skillsDir.listFiles()?.isEmpty() ?: true)
+    }
+
+    @Test
+    fun `typed private payload is not written into a reusable skill`() {
+        val tracker = AniobHippocampusTracker(skillsDir = skillsDir)
+        tracker.beginTask("private", "Send a private message")
+        tracker.recordStep(step(1, AniobAction.InputText(SemanticTarget.SomIndex(1), "private message body")))
+
+        assertNull(tracker.consolidateOnSuccess("private", "Send a private message", 1, 1, 0, 100))
+        assertTrue(skillsDir.listFiles()?.isEmpty() ?: true)
     }
 
     @Test

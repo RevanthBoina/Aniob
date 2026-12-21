@@ -55,6 +55,9 @@ import java.util.*
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 
+internal fun shouldQueueChatInput(isRunning: Boolean, hasActiveTask: Boolean, queueAsNextTask: Boolean): Boolean =
+    isRunning && (queueAsNextTask || !hasActiveTask)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AniobChatScreen(
@@ -92,8 +95,13 @@ fun AniobChatScreen(
     val app = context.applicationContext as? com.aniob.app.AniobApplication
     val workflowState by (app?.workflowCoordinator?.workflowState?.collectAsState() ?: remember { mutableStateOf(null) })
     var promptInput by rememberSaveable { mutableStateOf("") }
+    var queueAsNextTask by rememberSaveable { mutableStateOf(false) }
     val isConnected = systemState?.accessibilityConnected ?: AniobAccessibilityService.isServiceConnected
     var bannerDismissed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.isRunning) {
+        if (!uiState.isRunning) queueAsNextTask = false
+    }
 
     LaunchedEffect(uiState.pendingInputPrefill) {
         val prefill = uiState.pendingInputPrefill
@@ -562,6 +570,27 @@ fun AniobChatScreen(
             )
         }
 
+        // While a run is active, make same-task instruction vs. next-task queue explicit.
+        if (uiState.isRunning && uiState.activeTask != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = !queueAsNextTask,
+                    onClick = { queueAsNextTask = false },
+                    label = { Text("Current task") },
+                    modifier = Modifier.testTag("input_mode_current_task")
+                )
+                FilterChip(
+                    selected = queueAsNextTask,
+                    onClick = { queueAsNextTask = true },
+                    label = { Text("Next task") },
+                    modifier = Modifier.testTag("input_mode_next_task")
+                )
+            }
+        }
+
         // 8. Input Composer (PROMPT 2)
         Row(
             modifier = Modifier
@@ -578,7 +607,14 @@ fun AniobChatScreen(
                     .weight(1f)
                     .testTag("chat_input"),
                 placeholder = {
-                    Text(if (uiState.isRunning) "Queue next task..." else "Message or command...")
+                    Text(
+                        when {
+                            !uiState.isRunning -> "Message or command..."
+                            uiState.activeTask == null -> "Queue a task after this response..."
+                            queueAsNextTask -> "Queue a separate task..."
+                            else -> "Add an instruction to this task..."
+                        }
+                    )
                 },
                 shape = RoundedCornerShape(20.dp),
                 enabled = true,
@@ -629,9 +665,15 @@ fun AniobChatScreen(
                         if (promptInput.isNotBlank()) {
                             val cmd = promptInput.trim()
                             promptInput = ""
-                            if (uiState.isRunning) {
+                            if (shouldQueueChatInput(
+                                    isRunning = uiState.isRunning,
+                                    hasActiveTask = uiState.activeTask != null,
+                                    queueAsNextTask = queueAsNextTask
+                                )
+                            ) {
                                 onQueueFollowUp(cmd)
                             } else {
+                                // The ViewModel routes this to the active task's ordered input channel.
                                 onSubmitTask(cmd)
                             }
                         }
@@ -640,8 +682,18 @@ fun AniobChatScreen(
                     modifier = Modifier.testTag("submit_button")
                 ) {
                     Icon(
-                        imageVector = if (uiState.isRunning) Icons.Default.Queue else Icons.Default.Send,
-                        contentDescription = if (uiState.isRunning) "Queue" else "Send",
+                        imageVector = if (shouldQueueChatInput(
+                                isRunning = uiState.isRunning,
+                                hasActiveTask = uiState.activeTask != null,
+                                queueAsNextTask = queueAsNextTask
+                            )
+                        ) Icons.Default.Queue else Icons.Default.Send,
+                        contentDescription = if (shouldQueueChatInput(
+                                isRunning = uiState.isRunning,
+                                hasActiveTask = uiState.activeTask != null,
+                                queueAsNextTask = queueAsNextTask
+                            )
+                        ) "Queue next task" else "Send instruction",
                         tint = MaterialTheme.colorScheme.onPrimary
                     )
                 }
