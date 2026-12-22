@@ -91,15 +91,41 @@ object AniobActionExecutor {
     }
 
     private fun groundToSetText(action: AniobAction.InputText, screen: AniobScreenState): DispatchCommand {
-        val resolved = com.aniob.core.perception.ActionTargetResolver.resolve(action, screen)
-            ?: return DispatchCommand.groundingMiss(action.target, missReason(action))
-        return DispatchCommand.SetText(
-            nodeId = resolved.node.id,
-            text = action.text,
-            clearFirst = action.clearFirst,
-            submit = action.submit,
-            targetDescription = action.target.describe()
-        )
+        // Field-specific resolution: a label, container or search entry routes to its real
+        // editor; tied fields surface as an explicit ambiguity for the clarification flow
+        // instead of a silent first-pick. Text still only ever lands in an editable field.
+        return when (val resolution = com.aniob.core.perception.ActionTargetResolver.resolveForInput(action, screen)) {
+            is com.aniob.core.perception.ActionTargetResolver.FieldResolution.Resolved ->
+                DispatchCommand.SetText(
+                    nodeId = resolution.node.id,
+                    text = action.text,
+                    clearFirst = action.clearFirst,
+                    submit = action.submit,
+                    targetDescription = action.target.describe()
+                )
+
+            is com.aniob.core.perception.ActionTargetResolver.FieldResolution.TapToFocus ->
+                DispatchCommand.SetText(
+                    nodeId = resolution.entry.id,
+                    text = action.text,
+                    clearFirst = action.clearFirst,
+                    submit = action.submit,
+                    targetDescription = action.target.describe(),
+                    tapEntryNodeId = resolution.entry.id
+                )
+
+            is com.aniob.core.perception.ActionTargetResolver.FieldResolution.Ambiguous ->
+                DispatchCommand.NoOp(
+                    "ambiguous_field:${action.target.describe()} " +
+                        "(${resolution.descriptions.joinToString(" | ")})"
+                )
+
+            is com.aniob.core.perception.ActionTargetResolver.FieldResolution.NotEditable ->
+                DispatchCommand.groundingMiss(action.target, "the named element is not an editable field")
+
+            is com.aniob.core.perception.ActionTargetResolver.FieldResolution.Missing ->
+                DispatchCommand.groundingMiss(action.target, missReason(action))
+        }
     }
 
     private fun planSwipe(

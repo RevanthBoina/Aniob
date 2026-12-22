@@ -354,4 +354,63 @@ class ObservePipelineTest {
         assertEquals(1, observation.nodes.first().id)
         assertEquals(60, observation.nodes.last().id)
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // Field identity metadata: hint, associated label, section
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun hintTextIsCarriedAndNamesAnOtherwiseBlankField() {
+        val blank = ObserveSnapshot(
+            className = "android.widget.EditText",
+            text = "",
+            hintText = "Email",
+            bounds = AniobRect(0, 0, 400, 80),
+            isEditable = true
+        )
+        val node = ObserveTreeCompactor.compact(listOf(container(listOf(blank))), "com.example")
+            .nodes.single { it.isEditable }
+        assertEquals("Email", node.hintText)
+        // The placeholder becomes the field's visible name when it has no text of its own.
+        assertEquals("Email", node.label)
+    }
+
+    @Test
+    fun hintAppearsInMarkupWhenTheLabelDoesNotSayIt() {
+        val field = ObserveSnapshot(
+            className = "android.widget.EditText",
+            text = "Work email",
+            hintText = "Email address",
+            bounds = AniobRect(0, 0, 400, 80),
+            isEditable = true
+        )
+        val node = ObserveTreeCompactor.compact(listOf(container(listOf(field))), "com.example")
+            .nodes.single { it.isEditable }
+        assertTrue(node.markup.contains("hint='Email address'"))
+    }
+
+    @Test
+    fun siblingLabelAboveAFieldIsStampedAsItsAssociation() {
+        val tree = container(listOf(text("Email", top = 100), editable("", top = 150)))
+        val node = ObserveTreeCompactor.compact(listOf(tree), "com.example")
+            .nodes.single { it.isEditable }
+        assertEquals("Email", node.associatedLabel)
+        assertEquals("Email", node.label)
+    }
+
+    @Test
+    fun sectionHeadingStampsTheFieldsBelowIt() {
+        val heading = ObserveSnapshot(
+            className = "android.widget.TextView",
+            text = "Billing",
+            bounds = AniobRect(0, 0, 400, 40),
+            isHeading = true
+        )
+        val tree = container(listOf(heading, text("Email", top = 60), editable("", top = 110)))
+        val node = ObserveTreeCompactor.compact(listOf(tree), "com.example")
+            .nodes.single { it.isEditable }
+        assertEquals("Billing", node.sectionLabel)
+        assertEquals("Email", node.associatedLabel)
+        assertEquals("Billing Email", node.label)
+    }
 }

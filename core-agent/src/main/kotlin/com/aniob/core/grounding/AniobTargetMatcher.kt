@@ -52,6 +52,153 @@ object AniobTargetMatcher {
         return if (tied.size == 1) Result.Match(tied.first(), tier) else Result.Ambiguous(tied)
     }
 
+    // ------------------------------------------------------------------ form fields ----
+
+    /**
+     * Source ranks for field matching, strongest first: the field's associated label (and its
+     * section-qualified form) is its explicit name; its own text/description/title next; the
+     * placeholder hint after that; the view-id tail (often literally `et_email`) last.
+     */
+    private const val RANK_ASSOCIATED = 0
+    private const val RANK_OWN_LABEL = 1
+    private const val RANK_HINT = 2
+    private const val RANK_VIEW_ID = 3
+
+    /**
+     * Deterministic "which editable field did the user mean?" for form filling.
+     *
+     * Priority: explicit identity is handled by the caller before this runs; here an exact
+     * associated label beats an exact hint, which beats a view-id token, and any tier on a
+     * stronger source beats the same tier on a weaker one. Section context breaks the remaining
+     * ties only when the query actually names a section ("Billing email" among two "Email"
+     * fields); a query that names neither section stays [Result.Ambiguous] — the caller asks
+     * instead of guessing the first field. A password field scores only on an exact
+     * label/associated-label match: loose tiers never select a protected field.
+     *
+     * [allNodes] is the full screen list, used only to recover a label/section association when
+     * the observation did not stamp one onto the field (legacy captures, vision nodes).
+     */
+    fun matchField(query: String, candidates: List<AniobNode>, allNodes: List<AniobNode> = candidates): Result {
+        val q = AniobTextFold.compact(query)
+        if (q.isEmpty()) return Result.None
+        val eligible = candidates.filter { it.isVisibleToUser && it.isEnabled && it.isEditable }
+        val scored = eligible.mapNotNull { node -> fieldScore(q, query, node, allNodes)?.let { node to it } }
+        if (scored.isEmpty()) return Result.None
+        val bestTierOrdinal = scored.minOf { it.second.first.ordinal }
+        val tierBest = scored.filter { it.second.first.ordinal == bestTierOrdinal }
+        val bestRank = tierBest.minOf { it.second.second }
+        var tied = tierBest.filter { it.second.second == bestRank }.map { it.first }
+        val tier = Tier.values()[bestTierOrdinal]
+        // Section tie-break: only when the query names one tied candidate's section and not the
+        // others'. Naming neither is a genuine tie and stays ambiguous.
+        if (tied.size > 1) {
+            val sectioned = tied.map { it to effectiveSectionLabel(it, allNodes) }
+            val named = sectioned.filter { (_, section) ->
+                section.isNotBlank() && AniobTextFold.compact(section).let { it.isNotEmpty() && q.contains(it) }
+            }
+            if (named.isNotEmpty() && named.size < tied.size) {
+                tied = named.map { it.first }
+            }
+        }
+        // A text view and its field often share bounds in legacy captures: one target, not two.
+        tied = tied.distinctBy { it.bounds }
+        return if (tied.size == 1) Result.Match(tied.first(), tier) else Result.Ambiguous(tied)
+    }
+
+    /** Best (tier, source rank) for one field, or null when no source matches the query. */
+    private fun fieldScore(q: String, rawQuery: String, node: AniobNode, allNodes: List<AniobNode>): Pair<Tier, Int>? {
+        val associated = effectiveAssociatedLabel(node, allNodes)
+        val section = effectiveSectionLabel(node, allNodes)
+        val sources = ArrayList<Pair<Int, String>>(6)
+        if (associated.isNotBlank()) sources.add(RANK_ASSOCIATED to associated)
+        if (associated.isNotBlank() && section.isNotBlank()) {
+            sources.add(RANK_ASSOCIATED to "$section $associated")
+        }
+        if (node.text.isNotBlank()) sources.add(RANK_OWN_LABEL to node.text)
+        if (node.contentDescription.isNotBlank()) sources.add(RANK_OWN_LABEL to node.contentDescription)
+        if (node.tooltip.isNotBlank()) sources.add(RANK_OWN_LABEL to node.tooltip)
+        if (node.paneTitle.isNotBlank()) sources.add(RANK_OWN_LABEL to node.paneTitle)
+        if (node.hintText.isNotBlank()) sources.add(RANK_HINT to node.hintText)
+        val viewIdTail = node.viewId.substringAfterLast('/').replace('_', ' ').replace('-', ' ')
+        if (viewIdTail.isNotBlank()) sources.add(RANK_VIEW_ID to viewIdTail)
+
+        var best: Pair<Tier, Int>? = null
+        for ((rank, value) in sources) {
+            val compactValue = AniobTextFold.compact(value)
+            if (compactValue.isEmpty()) continue
+            val tier = tierFor(q, rawQuery, value, compactValue) ?: continue
+            // A protected field is selectable only by its exact name, never by hint, typo or
+            // similarity: "password"-ish queries must not wander into it.
+            if (node.isPassword && !(tier == Tier.EXACT && rank <= RANK_OWN_LABEL)) continue
+            val candidate = tier to rank
+            if (best == null || candidate.first.ordinal < best!!.first.ordinal ||
+                (candidate.first.ordinal == best!!.first.ordinal && candidate.second < best!!.second)
+            ) {
+                best = candidate
+            }
+        }
+        return best
+    }
+
+    /**
+     * The label that names [node]: its stamped association when present, else the nearest
+     * label-like node directly above or left of it on the same screen. Geometry only — the
+     * association is a proximity claim, used for matching, never for dispatch identity.
+     */
+    internal fun effectiveAssociatedLabel(node: AniobNode, allNodes: List<AniobNode>): String {
+        if (node.associatedLabel.isNotBlank()) return node.associatedLabel
+        var bestAbove: Pair<Int, String>? = null
+        var bestLeft: Pair<Int, String>? = null
+        for (candidate in allNodes) {
+            if (candidate === node || candidate.isEditable || candidate.isScrollable) continue
+            val label = candidate.text.ifBlank { candidate.contentDescription }
+            if (label.isBlank() || candidate.bounds.isEmpty) continue
+            val gapAbove = node.bounds.top - candidate.bounds.bottom
+            if (gapAbove in -4..maxOf(node.height * 2, 48) &&
+                candidate.bounds.horizontalOverlap(node.bounds) >=
+                minOf(candidate.width, node.width) * 3 / 10
+            ) {
+                if (bestAbove == null || gapAbove < bestAbove!!.first) bestAbove = gapAbove to label
+            }
+            val gapLeft = node.bounds.left - candidate.bounds.right
+            if (gapLeft in -4..maxOf(node.width, 48) &&
+                candidate.bounds.verticalOverlap(node.bounds) >=
+                minOf(candidate.height, node.height) * 3 / 10
+            ) {
+                if (bestLeft == null || gapLeft < bestLeft!!.first) bestLeft = gapLeft to label
+            }
+        }
+        return bestAbove?.second ?: bestLeft?.second ?: ""
+    }
+
+    /**
+     * The section heading governing [node]: its stamped section when present, else the nearest
+     * heading above it on the same screen (bounded so a stray title far away is not a section).
+     */
+    internal fun effectiveSectionLabel(node: AniobNode, allNodes: List<AniobNode>): String {
+        if (node.sectionLabel.isNotBlank()) return node.sectionLabel
+        var best: Pair<Int, String>? = null
+        for (candidate in allNodes) {
+            if (!candidate.isHeading) continue
+            val label = candidate.text.ifBlank { candidate.contentDescription }
+            if (label.isBlank()) continue
+            val gap = node.bounds.top - candidate.bounds.bottom
+            if (gap < -4 || gap > MAX_SECTION_GAP_PX) continue
+            val overlaps = candidate.bounds.horizontalOverlap(node.bounds) >=
+                minOf(candidate.width, node.width) / 5
+            val aligned = kotlin.math.abs(candidate.bounds.left - node.bounds.left) <= MAX_SECTION_ALIGN_PX
+            if (!overlaps && !aligned) continue
+            if (best == null || gap < best!!.first) best = gap to label
+        }
+        return best?.second ?: ""
+    }
+
+    /** How far above a field its section heading may sit in the geometry fallback. */
+    private const val MAX_SECTION_GAP_PX = 1600
+
+    /** Left-edge alignment tolerance for the section-heading geometry fallback. */
+    private const val MAX_SECTION_ALIGN_PX = 120
+
     private fun bestTier(q: String, rawQuery: String, node: AniobNode): Tier? {
         val labels = listOf(node.text, node.contentDescription, node.tooltip, node.paneTitle).filter { it.isNotBlank() }
         var best: Tier? = null
