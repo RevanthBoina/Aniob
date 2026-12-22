@@ -939,7 +939,8 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         list: MutableList<AniobNode>,
         depth: Int,
         clipBounds: AniobRect,
-        includeInvisible: Boolean
+        includeInvisible: Boolean,
+        sectionLabel: String = ""
     ) {
         if (depth > 75 || list.size >= 8000) return
 
@@ -1001,7 +1002,7 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
                 node.getChild(i)
             } ?: continue
             val childIsHeading = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) child.isHeading else false
-            val childText = child.text?.toString()?.let(::sanitizeForXml).orEmpty()
+            val childText = child.text?.toString().orEmpty().sanitizeForXml()
             traverseNodeBounded(child, list, depth + 1, nextClip, includeInvisible, childSection)
             if (childIsHeading && childText.isNotBlank()) childSection = childText
             child.recycle()
