@@ -111,7 +111,8 @@ enum class DeviceCommand(
         required = listOf("number|contact"), optional = listOf("speaker"), risk = DeviceRisk.CONFIRM
     ),
     MESSAGE_WHATSAPP(
-        "whatsapp_message", DeviceCommandGroup.COMMS, "open a WhatsApp chat (number or saved contact name) with the text pre-filled, then tap Send",
+        "whatsapp_message", DeviceCommandGroup.COMMS,
+        "open a WhatsApp chat (number or saved contact name) with the text pre-filled; opening the draft does not send it — the user taps Send, or a later confirmed screen tap does",
         required = listOf("phone|contact"), optional = listOf("text"), completesOnDispatch = false
     ),
     MESSAGE_TELEGRAM(
@@ -138,8 +139,10 @@ enum class DeviceCommand(
         risk = DeviceRisk.CONFIRM, needsNotificationAccess = true
     ),
     NOTIFICATION_ACTION(
-        "notification_action", DeviceCommandGroup.NOTIFICATIONS, "press a notification button by its title",
-        required = listOf("title"), optional = listOf("match", "package", "key"), needsNotificationAccess = true
+        "notification_action", DeviceCommandGroup.NOTIFICATIONS,
+        "press a notification button by its title (asks first: a notification button can send, call, delete or pay)",
+        required = listOf("title"), optional = listOf("match", "package", "key"),
+        risk = DeviceRisk.CONFIRM, needsNotificationAccess = true
     ),
     OTP_STATUS(
         "otp_status", DeviceCommandGroup.NOTIFICATIONS, "is a fresh verification code waiting (never reveals digits)",
@@ -219,7 +222,7 @@ enum class DeviceCommand(
 
     // ---- Maps & location ---------------------------------------------------------------------
     NAVIGATE(
-        "navigate", DeviceCommandGroup.MAPS, "turn-by-turn navigation (mode=d|w|b|l)",
+        "navigate", DeviceCommandGroup.MAPS, "start turn-by-turn navigation in a maps app (mode=d|w|b|l)",
         required = listOf("destination"), optional = listOf("mode")
     ),
     MAPS_SEARCH("maps_search", DeviceCommandGroup.MAPS, "search places on the map", required = listOf("query")),
@@ -241,8 +244,8 @@ enum class DeviceCommand(
      * never trusted to choose the recipient.
      */
     val reachesOutside: Boolean
-        get() = group == DeviceCommandGroup.COMMS || this == NOTIFICATION_REPLY || this == OPEN_URL ||
-            this == CLIPBOARD_SET || this == LOCATION_SHARE
+        get() = group == DeviceCommandGroup.COMMS || this == NOTIFICATION_REPLY || this == NOTIFICATION_ACTION ||
+            this == OPEN_URL || this == CLIPBOARD_SET || this == LOCATION_SHARE
 
     /** Every argument name this command understands. */
     val argNames: List<String> = (required.flatMap { it.split('|') } + optional).distinct()

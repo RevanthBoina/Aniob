@@ -123,7 +123,8 @@ class AniobOmniRouteProvider(
                             routedModel,
                             promptChars + systemPrompt.length,
                             fullContent.length,
-                            System.currentTimeMillis() - startTime
+                            System.currentTimeMillis() - startTime,
+                            chatTurnCategories(turns, screenshotBase64 = null)
                         )
                         return@withContext fullContent
                     } else {
@@ -245,7 +246,8 @@ class AniobOmniRouteProvider(
                             routedModel,
                             promptChars + systemPrompt.length,
                             full.length,
-                            System.currentTimeMillis() - startTime
+                            System.currentTimeMillis() - startTime,
+                            chatTurnCategories(turns, screenshotBase64)
                         )
                         onDelta(full)
                         return@withContext full
@@ -340,7 +342,8 @@ class AniobOmniRouteProvider(
                         effectiveModel,
                         userPrompt.length + systemPrompt.length,
                         raw.length,
-                        System.currentTimeMillis() - startTime
+                        System.currentTimeMillis() - startTime,
+                        actionStepCategories(screenshotBase64)
                     )
                     return@withContext Result.success(raw)
                 }
@@ -465,6 +468,26 @@ class AniobOmniRouteProvider(
     /** A 4xx on the streaming shape; the caller retries once without `stream`. */
     private class StreamingRejected(message: String) : IOException(message)
 
+    /** Egress categories for a chat request built from [turns]: the prompt itself, plus */
+    private fun chatTurnCategories(
+        turns: List<ChatTurn>,
+        screenshotBase64: String?
+    ): Set<EgressDataCategory> = buildSet {
+        add(EgressDataCategory.USER_PROMPT)
+        if (turns.size > 1) add(EgressDataCategory.CONVERSATION_HISTORY)
+        if (!screenshotBase64.isNullOrBlank()) add(EgressDataCategory.SCREENSHOT)
+    }
+
+    /**
+     * Egress categories for an executor action-step request: its prompt carries the user's
+     * instruction and the live screen observation, and may carry a screenshot.
+     */
+    private fun actionStepCategories(screenshotBase64: String?): Set<EgressDataCategory> = buildSet {
+        add(EgressDataCategory.USER_PROMPT)
+        add(EgressDataCategory.SCREEN_TEXT)
+        if (!screenshotBase64.isNullOrBlank()) add(EgressDataCategory.SCREENSHOT)
+    }
+
     private fun buildMessages(systemPrompt: String, userPrompt: String, screenshotBase64: String?): JSONArray =
         buildMessages(systemPrompt, listOf(ChatTurn(ChatTurn.USER, userPrompt)), screenshotBase64)
 
@@ -555,7 +578,8 @@ class AniobOmniRouteProvider(
                         routedModel,
                         userPrompt.length + systemPrompt.length,
                         rawContent.length,
-                        System.currentTimeMillis() - startTime
+                        System.currentTimeMillis() - startTime,
+                        actionStepCategories(screenshotBase64)
                     )
                     return@withContext Result.success(rawContent)
                 } else {

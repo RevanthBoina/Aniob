@@ -24,15 +24,21 @@ import com.aniob.core.domain.DeviceRisk
  */
 object AniobCapabilityManifest {
 
-    /** Runtime availability of the things some commands depend on. Defaults assume "available". */
+    /**
+     * Runtime availability of the things some commands depend on.
+     *
+     * Every field defaults to **false**: unknown means unavailable. Production callers must
+     * supply a live probe (`AniobCapabilityProbe.snapshot` in `:app`); defaulting to "granted"
+     * would advertise commands that cannot run and invite the model to emit them into a wall.
+     */
     data class DeviceState(
-        val accessibility: Boolean = true,
-        val notificationAccess: Boolean = true,
-        val callPhone: Boolean = true,
-        val contacts: Boolean = true,
-        val location: Boolean = true,
-        val allFilesAccess: Boolean = true,
-        val dndAccess: Boolean = true
+        val accessibility: Boolean = false,
+        val notificationAccess: Boolean = false,
+        val callPhone: Boolean = false,
+        val contacts: Boolean = false,
+        val location: Boolean = false,
+        val allFilesAccess: Boolean = false,
+        val dndAccess: Boolean = false
     )
 
     /**

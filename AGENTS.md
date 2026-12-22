@@ -127,3 +127,35 @@ See `docs/ACTION_PLANS.md` for the contract; the invariants that must not be "si
 * Account registration is not the bootstrap client ID: persist the callback-issued ID before code exchange and retain it on sign-out; forget it on provider deletion. RS256/JWKS identity + issuer/audience/expiry/nonce and granted plan scope must validate before `SignedIn`. Production token clients must supply `AniobJwksIdTokenVerifier`; the default rejects identity. Tests may inject fakes only for non-crypto contracts.
 * Session/pending codec v2 intentionally invalidates unverified legacy records. Logout must cancel/join sign-in before clearing state. Wrong-state callback traffic must not consume a valid attempt. Keep OAuth bound to IPv4 loopback even though browser preview servers use wildcard bindings.
 * `SystemState.localModelReady` means an installed local model; `cloudReady` follows the selected provider through `AniobCloudSourceSelector`; `modelReady` is their union. Auth/source changes refresh this snapshot without inference calls. Model availability and a successful inference test remain separate concepts.
+
+## Campaign hardenings (PR #52) — invariants added
+
+- **Coordinate/box targets never cross the model boundary.** `AniobActionSchema`
+  refuses `kind=coord|box|coordinate|bounding_box` in both the single-action and
+  burst parsers (kind-based, not field-based — a box carries no `x`/`y` key).
+  Internal healed-node targets stay internal; trajectory decoders skip recorded
+  pixel steps. See `docs/ADR/0003-coordinate-targets-model-boundary.md`.
+- **`notification_action` is CONFIRM-risk and `reachesOutside`.** A notification
+  button is an arbitrary commit point; `AskPolicy` classifies it SEND and
+  escalates by button title (SECRET/DELETE/MONEY). Never a reflex. See ADR-0002.
+- **Message-draft commands do not send.** `whatsapp_message`/`telegram_message`/
+  `sms_message` open pre-filled drafts (`completesOnDispatch=false`); summaries
+  must not claim they tap Send.
+- **`DeviceState` defaults are fail-closed** (unknown = unavailable). The only
+  production constructor is `AniobCapabilityProbe.snapshot`; do not reintroduce
+  all-true defaults for convenience in prompts or tests.
+- **Secret store levels are honest.** `AniobSecretStore` persists only via
+  Keystore-backed encrypted prefs, else session-only memory (`securityLevel`);
+  the software-derived fallback's *writing* side is deleted — legacy ciphertext
+  is read once for migration and removed. `isAvailable` is availability, not a
+  security claim. See ADR-0001.
+- **Egress records declare data categories.** Every `AniobEgressLedger.record`
+  call site passes `EgressDataCategory` values for what the request actually
+  carried (no content, ever). New provider paths must record too.
+- **No resurrecting `AniobOpenAICompatProvider`** (deleted: zero callers,
+  unrecorded egress, raw response bodies in errors) without the ledger +
+  sanitized-error contract.
+- **Docs are part of the change**: `Design.md` (product), `docs/AGENT_ACTIONS.md`
+  (catalogue generated from `DeviceCommand`), lifecycle/privacy/security/
+  permissions/retention/providers/memory/testing/device/release docs, and
+  `docs/ROADMAP.md` evidence labels. Update them with the slice, not after.

@@ -58,9 +58,10 @@ Set "submit": true when the text is a query or a phone number and the field must
     private val BURST_COORDINATE_FIELDS = listOf(
         "x", "y", "startx", "starty", "endx", "endy", "bounds", "target_node_id", "targetnodeid"
     )
-    private fun hasBurstCoordinateFields(json: String): Boolean = BURST_COORDINATE_FIELDS.any { field ->
-        Regex("\"${Regex.escape(field)}\"\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(json)
-    }
+    private fun hasBurstCoordinateFields(json: String): Boolean =
+        BURST_COORDINATE_FIELDS.any { field ->
+            Regex("\"${Regex.escape(field)}\"\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(json)
+        } || COORDINATE_KIND_REGEX.containsMatchIn(json)
 
     private val TOOL_OBJECT = Regex("\\{(?:[^{}]|\\{[^{}]*\\})*\"tool\"\\s*:\\s*\"[^\"]+\"(?:[^{}]|\\{[^{}]*\\})*\\}", RegexOption.DOT_MATCHES_ALL)
     private val ARGS_BLOCK_REGEX = Regex("\"args\"\\s*:\\s*\\{([^{}]*)\\}")
@@ -436,7 +437,15 @@ Set "submit": true when the text is a query or a phone number and the field must
             parseSingleActionArrayOrNull(json)
         }
 
-    /** Serializes back to the wire shape (used by tests and repair prompts). */
+    /**
+     * Serializes back to the wire shape (used by tests, repair prompts, trajectory archival
+     * and fine-tuning examples).
+     *
+     * Deliberate asymmetry: an internally healed [SemanticTarget.NormalizedCoordinate] or
+     * [SemanticTarget.BoundingBox] is serialized for the archival record, but the parser
+     * refuses those kinds on the model boundary above — a recorded step that names pixels is
+     * skipped by decoders (e.g. `AniobTrajectoryCodec`) instead of being replayed blind.
+     */
     fun toActionJson(action: AniobAction): String = when (action) {
         is AniobAction.Tap -> """{"thought":"${esc(action.thought)}","tool":"TAP","target":${targetJson(action.target)}}"""
         is AniobAction.LongPress -> """{"thought":"${esc(action.thought)}","tool":"LONG_PRESS","target":${targetJson(action.target)},"duration_ms":${action.durationMs}}"""
@@ -479,18 +488,10 @@ Set "submit": true when the text is a query or a phone number and the field must
         val block = TARGET_BLOCK_REGEX.find(json)?.groupValues?.get(1)
         if (block != null) {
             val kind = str(block, "kind")?.trim()?.lowercase()
-            if (kind == "coord") {
-                val x = int(block, "x") ?: return null
-                val y = int(block, "y") ?: return null
-                return SemanticTarget.NormalizedCoordinate(x, y)
-            }
-            if (kind == "box") {
-                val left = int(block, "left") ?: return null
-                val top = int(block, "top") ?: return null
-                val right = int(block, "right") ?: return null
-                val bottom = int(block, "bottom") ?: return null
-                return SemanticTarget.BoundingBox(left, top, right, bottom)
-            }
+            // Coordinate/box targets are internal grounding results (a healed node on a live
+            // screen), never LLM input: pixels must be derived from the live tree, so a model
+            // naming them is refused here instead of being grounded blind.
+            if (kind == "coord" || kind == "box" || kind == "coordinate" || kind == "bounding_box") return null
             val value = str(block, "value") ?: int(block, "value")?.toString()
             val exact = bool(block, "exact") ?: false
             if (kind == null || value == null) return null
@@ -513,6 +514,12 @@ Set "submit": true when the text is a query or a phone number and the field must
         return null
     }
 
+    /** A `coord`/`box` target kind names pixels directly, whatever fields it carries. */
+    private val COORDINATE_KIND_REGEX = Regex(
+        "\"kind\"\\s*:\\s*\"(?:coord|box|coordinate|bounding_box)\"",
+        RegexOption.IGNORE_CASE
+    )
+
     private fun rejectCoordinateFields(json: String) {
         val lower = json.lowercase()
         // Match the field *name* (quoted and followed by a colon) so a thought value of "x"
@@ -520,9 +527,12 @@ Set "submit": true when the text is a query or a phone number and the field must
         val offending = COORDINATE_FIELD_REGEXES.entries
             .filter { (_, regex) -> regex.containsMatchIn(lower) }
             .map { it.key }
-        if (offending.isNotEmpty()) {
+        // A box target ({"kind":"box","left":…}) carries no x/y key, so the field check above
+        // misses it; the kind alone is enough to refuse it at this LLM boundary.
+        if (offending.isNotEmpty() || COORDINATE_KIND_REGEX.containsMatchIn(json)) {
+            val named = (offending + if (COORDINATE_KIND_REGEX.containsMatchIn(json)) listOf("coord/box target") else emptyList())
             throw ActionSchemaException(
-                "coordinate field(s) ${offending.joinToString(", ")} are not allowed; " +
+                "coordinate field(s) ${named.joinToString(", ")} are not allowed; " +
                     "use target:{kind,value} — pixels are resolved from the live tree"
             )
         }
