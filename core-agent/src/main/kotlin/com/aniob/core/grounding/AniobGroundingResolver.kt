@@ -161,6 +161,114 @@ object AniobGroundingResolver {
 
     private fun AniobNode.toResolved(): Resolved = Resolved(node = this, x = centerX, y = centerY, source = source)
 
+    // ------------------------------------------------------------- tap fallback ----
+
+    /**
+     * Words that mark a control whose activation must never be repeated through a second
+     * channel: sending, paying, deleting, submitting and their kin. A fallback gesture after
+     * a node action that may already have fired would duplicate the outward effect.
+     */
+    private val OUTWARD_WORDS = setOf(
+        "send", "submit", "pay", "payment", "checkout", "delete", "remove", "confirm",
+        "post", "publish", "reply", "buy", "purchase", "transfer", "withdraw", "order",
+        "sendmessage", "placeorder", "paynow", "buynow", "sendnow"
+    )
+
+    /**
+     * Toggle/state words: a second tap does not repeat the first, it undoes it (follow,
+     * like, subscribe, mute) or re-fires a call. Same no-second-channel rule as outward words.
+     */
+    private val STATEFUL_WORDS = setOf(
+        "follow", "following", "unfollow", "like", "liked", "favorite", "favourite",
+        "subscribe", "subscribed", "mute", "muted", "bookmark", "saved"
+    )
+
+    /** Whole-label confirm words: short labels that mean "commit this". */
+    private val CONFIRM_LABELS = setOf(
+        "ok", "okay", "confirm", "confirmed", "done", "yes", "allow", "agree", "proceed", "continue"
+    )
+
+    private const val MAX_BUTTON_LABEL_TOKEN_LEN = 24
+
+    /**
+     * True when [label] or [resourceId] names a control that must never receive a second,
+     * fallback tap: an outward action (send/pay/delete/submit…), a short confirm label, a
+     * toggle that a repeat tap would undo, or a resource id whose tail contains such a word
+     * (`…/btn_send_message`, `…/payNow`). Precision over recall: when in doubt, true.
+     */
+    fun mayBeOutward(label: String?, resourceId: String?): Boolean {
+        val trimmed = label?.trim().orEmpty()
+        if (trimmed.isNotEmpty()) {
+            val compact = com.aniob.core.text.AniobTextFold.compact(trimmed)
+            if (compact in CONFIRM_LABELS) return true
+            val words = com.aniob.core.text.AniobTextFold.tokens(trimmed)
+            if (words.any { it in OUTWARD_WORDS }) return true
+            // Stateful words only convict short labels: a paragraph mentioning "like" is prose.
+            if (trimmed.length <= MAX_BUTTON_LABEL_TOKEN_LEN && words.any { it in STATEFUL_WORDS }) return true
+        }
+        if (!resourceId.isNullOrBlank()) {
+            val tail = resourceId.substringAfterLast('/')
+            val words = tail.split(Regex("(?<=[a-z0-9])(?=[A-Z])|[^A-Za-z0-9]+"))
+                .map { it.lowercase() }
+                .filter { it.isNotEmpty() }
+            if (words.any { it in OUTWARD_WORDS || it in STATEFUL_WORDS }) return true
+        }
+        return false
+    }
+
+    /**
+     * Coordinate-fallback re-grounding: the smallest actionable node on the CURRENT screen that
+     * contains ([x], [y]) and is safe to tap as a fallback — visible, enabled, not a scrollable
+     * container, not covering a large share of the screen, not under the keyboard, and not an
+     * outward/stateful control (see [mayBeOutward]). Ties break toward the centre nearest the
+     * point. When [intended] is given (the originally grounded target), the pick must still be
+     * that control, inside it, or containing it — never a coincidental neighbour that merely
+     * happens to sit under the point after a transition. Returns null when nothing qualifies:
+     * the caller reports failure rather than gesturing blind.
+     */
+    fun pickTapFallback(
+        x: Int,
+        y: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        nodes: List<AniobNode>,
+        intended: AniobNode? = null,
+        imeRect: com.aniob.core.domain.AniobRect? = null
+    ): AniobNode? {
+        if (screenWidth <= 0 || screenHeight <= 0) return null
+        if (imeRect != null && imeRect.contains(x, y)) return null
+        val maxArea = (screenWidth.toLong() * screenHeight * 0.35).toLong()
+        val maxHeight = (screenHeight * 0.50).toInt()
+        val candidates = nodes.filter { node ->
+            node.isVisibleToUser && node.isEnabled && !node.isScrollable &&
+                (node.isClickable || node.isEditable || node.isCheckable) &&
+                node.width > 0 && node.height in 1..maxHeight &&
+                node.bounds.area.toLong() in 1..maxArea &&
+                node.bounds.contains(x, y) &&
+                (imeRect == null || !imeRect.contains(node.centerX, node.centerY)) &&
+                !mayBeOutward(
+                    node.associatedLabel.ifBlank { node.text.ifBlank { node.contentDescription } },
+                    node.viewId
+                )
+        }
+        val picked = candidates.minWithOrNull(
+            compareBy<AniobNode> { it.bounds.area }
+                .thenBy { kotlin.math.hypot((it.centerX - x).toDouble(), (it.centerY - y).toDouble()) }
+        ) ?: return null
+        if (intended != null && !isSameControlArea(picked, intended)) return null
+        return picked
+    }
+
+    /** True when [picked] is [intended], inside it, or the clickable ancestor containing it. */
+    private fun isSameControlArea(picked: AniobNode, intended: AniobNode): Boolean {
+        // Identity by view id is only evidence when the id is actually present: two blank-id
+        // buttons of the same class that merely overlap are different controls.
+        if (intended.viewId.isNotBlank() && picked.className == intended.className &&
+            picked.viewId == intended.viewId && !picked.bounds.intersect(intended.bounds).isEmpty
+        ) return true
+        return picked.bounds.encloses(intended.bounds) || intended.bounds.encloses(picked.bounds)
+    }
+
     fun resolveContainer(target: SemanticTarget?, liveScreen: AniobScreenState): AniobNode? {
         val scrollables = liveScreen.nodes.filter { it.isScrollable }
         if (scrollables.isEmpty()) return null

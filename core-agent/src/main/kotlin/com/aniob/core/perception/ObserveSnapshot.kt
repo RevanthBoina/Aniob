@@ -32,7 +32,12 @@ data class ObserveSnapshot(
     val tooltip: String = "",
     val platformIndex: Int = -1,
     val children: List<ObserveSnapshot> = emptyList(),
-    val isFocused: Boolean = false
+    val isFocused: Boolean = false,
+    /**
+     * Platform hint text for an editable node (shown inside the empty field). Carries the field's
+     * own placeholder wording across the :app/:core-agent boundary; "" when the platform has none.
+     */
+    val hintText: String = ""
 ) {
     /** A node the user can act on. */
     val isInteractive: Boolean

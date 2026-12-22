@@ -55,7 +55,12 @@ internal suspend fun AniobViewModel.pipelineAct(
 
         val captureLambda: suspend () -> AniobScreenState = {
             screenReads++; screenCaptureCount++; app.researchTelemetry.recordTreeRead()
-            accessibility?.captureCurrentScreenState() ?: currentScreen
+            val captureStarted = android.os.SystemClock.uptimeMillis()
+            val captured = accessibility?.captureCurrentScreenState() ?: currentScreen
+            app.researchTelemetry.recordStage(
+                "OBSERVE", android.os.SystemClock.uptimeMillis() - captureStarted
+            )
+            captured
         }
 
         // The screen the action was planned on: the two-tier verifier compares against it.
@@ -100,6 +105,7 @@ internal suspend fun AniobViewModel.pipelineAct(
                 tap = act as? AniobAction.Tap,
                 tapTarget = dispatch?.tapTarget
             )
+            app.researchTelemetry.recordStage("VERIFY", fast.elapsedMs)
             fast.screenshotBase64?.let { bitmap ->
                 val id = com.aniob.core.verify.FastVerify
                     .screenIdentity(fast.screen ?: origin)
@@ -143,9 +149,15 @@ internal suspend fun AniobViewModel.pipelineAct(
                     // the screen scrolls, one forward scroll usually reveals it. Doing that
                     // here, before the model is asked again, is the difference between one
                     // round trip and three.
-                    val plannedMiss = act.semanticTarget() != null &&
-                        com.aniob.core.execution.AniobActionExecutor
-                            .planDispatch(act, dispatchOrigin) is DispatchCommand.NoOp
+                    val plannedMiss = act.semanticTarget() != null && run {
+                        val planStarted = android.os.SystemClock.uptimeMillis()
+                        val planned = com.aniob.core.execution.AniobActionExecutor
+                            .planDispatch(act, dispatchOrigin)
+                        app.researchTelemetry.recordStage(
+                            "RESOLVE", android.os.SystemClock.uptimeMillis() - planStarted
+                        )
+                        planned is DispatchCommand.NoOp
+                    }
                     var dispatch = dispatchActionSync(accessibility, act,
                         burstDispatchTreeHash ?: dispatchOrigin.screenHash.ifBlank { dispatchOrigin.treeHash }, waitForIdle = false)
                     actionsDispatched++
@@ -162,9 +174,14 @@ internal suspend fun AniobViewModel.pipelineAct(
                         namedText != null
                     ) {
                         namedSearchTried = true
+                        val retryStarted = android.os.SystemClock.uptimeMillis()
                         val found = scrollUntilTargetVisible(accessibility, dispatchOrigin, namedTarget, namedText)
+                        app.researchTelemetry.recordStage(
+                            "RETRY", android.os.SystemClock.uptimeMillis() - retryStarted
+                        )
                         if (found?.found == true) {
-                            dispatch = dispatchActionSync(accessibility, act)
+                            // `found` is a fresh capture from the scroll search: dispatch now.
+                            dispatch = dispatchActionSync(accessibility, act, waitForIdle = false)
                             if (dispatch.dispatched) screenAfter = awaitTransition(act, dispatch) ?: found.screen
                             app.eventLogger.info(
                                 "AniobViewModel",
@@ -197,7 +214,9 @@ internal suspend fun AniobViewModel.pipelineAct(
                                     "Pre-observe scroll: target has no stable identity, re-planning"
                                 )
                             } else {
-                                dispatch = dispatchActionSync(accessibility, retry)
+                                // `revealed` was just captured after the event-quiet settle: no
+                                // additional idle wait before the retry dispatch.
+                                dispatch = dispatchActionSync(accessibility, retry, waitForIdle = false)
                                 if (dispatch.dispatched) screenAfter = awaitTransition(retry, dispatch) ?: revealed
                             }
                             if (dispatch.dispatched) {

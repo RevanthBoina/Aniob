@@ -38,7 +38,13 @@ sealed interface DispatchCommand {
         val clearFirst: Boolean = false,
         /** Press the IME action once the text is committed (search boxes, dialer). */
         val submit: Boolean = false,
-        override val targetDescription: String
+        override val targetDescription: String,
+        /**
+         * When set, [nodeId] names a tappable input entry (a fake search bar), not an editor:
+         * the platform layer taps it, observes which editor gains focus, and types only there.
+         * No text is written to the entry node itself.
+         */
+        val tapEntryNodeId: Int? = null
     ) : DispatchCommand
 
     data class SwipeGesture(

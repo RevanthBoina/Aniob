@@ -78,7 +78,9 @@ class ResearchTelemetryManager(
         var questionsBeforeStart: Int = 0,
         var fastSkippedSteps: Int = 0,
         var userCorrected: Boolean = false,
-        var endedElapsedMs: Long? = null
+        var endedElapsedMs: Long? = null,
+        /** Per-stage duration samples (ms) for this run; timings only, never content. */
+        val stageSamples: MutableMap<String, MutableList<Long>> = mutableMapOf()
     )
 
     private val appContext = context.applicationContext
@@ -210,6 +212,22 @@ class ResearchTelemetryManager(
     }
 
     fun recordActionCompleted() = synchronized(lock) { active?.let { it.lastActionCompletedMs = clock() } }
+
+    /**
+     * Records one stage duration sample (milliseconds) for the active run. Stages are the
+     * pipeline's own boundaries — OBSERVE, RESOLVE, IDLE_WAIT, NODE_ACTION, GESTURE,
+     * FOCUS_READY, TEXT_COMMIT, VERIFY, RETRY, MODEL — recorded so latency work measures
+     * before cutting. Samples are durations only: never typed values, passwords, OTPs, raw
+     * screen text or screenshots. Bounded per stage so a long run cannot grow without limit.
+     */
+    fun recordStage(stage: String, durationMs: Long) {
+        if (durationMs < 0L) return
+        synchronized(lock) {
+            val run = active ?: return
+            val samples = run.stageSamples.getOrPut(stage) { mutableListOf() }
+            if (samples.size < MAX_STAGE_SAMPLES) samples.add(durationMs)
+        }
+    }
 
     fun recordCompletionMessageShown(runId: String = "") = synchronized(lock) {
         val run = if (runId.isBlank()) active else closing[runId] ?: active?.takeIf { it.runId == runId }
@@ -350,7 +368,8 @@ class ResearchTelemetryManager(
                 messageDelayMs = current.messageDelayMs,
                 questionsBeforeStart = current.questionsBeforeStart,
                 fastSkippedSteps = current.fastSkippedSteps,
-                featureMask = current.featureMask
+                featureMask = current.featureMask,
+                stageLatencyMs = ResearchRun.summarizeStages(current.stageSamples)
             )
             if (run.isCombination) saveCombination(run) else {
                 store.append(run)
@@ -525,6 +544,9 @@ class ResearchTelemetryManager(
         const val RUNS_FILE = ResearchRunStore.RUNS_FILE
         const val SUMMARY_FILE = ResearchRunStore.SUMMARY_FILE
         private const val PREFS_NAME = "aniob_research"
+
+        /** Hard cap on stage samples retained per stage per run (memory bound, not a metric). */
+        private const val MAX_STAGE_SAMPLES = 512
         private const val KEY_MODE = "ablation_mode"
         private const val KEY_STUDY_PASS = "study_pass"
     }

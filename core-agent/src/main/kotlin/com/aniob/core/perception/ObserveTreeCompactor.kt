@@ -32,7 +32,13 @@ data class CompactNode(
     val tooltip: String = "",
     val platformIndex: Int = -1,
     val markup: String = "",
-    val isFocused: Boolean = false
+    val isFocused: Boolean = false,
+    /** Placeholder hint of an editable field, when the platform exposed one. */
+    val hintText: String = "",
+    /** Sibling label associated with this editable field (same parent, directly above/left). */
+    val associatedLabel: String = "",
+    /** Nearest preceding section heading governing this field, when there is one. */
+    val sectionLabel: String = ""
 ) {
     val isInteractive: Boolean
         get() = isClickable || isCheckable || isEditable || isScrollable
@@ -94,6 +100,63 @@ object ObserveTreeCompactor {
         )
         val drafts = ArrayList<Draft>()
 
+        // Field meaning that only the tree still knows: which label belongs to which editable
+        // (a non-interactive sibling directly above/left of it in the same parent), and which
+        // section heading governs it (the last heading seen in document order). Stamped here,
+        // while parentage still exists, so the flat node list keeps "Billing email" distinct
+        // from "Account email" instead of two blank boxes. Identity-keyed: populated in one
+        // bounded pre-pass over the visible tree.
+        val associatedByNode = java.util.IdentityHashMap<ObserveSnapshot, String>()
+        val sectionByNode = java.util.IdentityHashMap<ObserveSnapshot, String>()
+
+        fun siblingLabelOf(field: ObserveSnapshot, siblings: List<ObserveSnapshot>): String {
+            var bestAbove: Pair<Int, String>? = null
+            var bestLeft: Pair<Int, String>? = null
+            for (candidate in siblings) {
+                if (candidate === field || !candidate.isVisible || candidate.isInteractive || !candidate.hasLabel) continue
+                val bounds = candidate.bounds
+                val gapAbove = field.bounds.top - bounds.bottom
+                val aboveLimit = maxOf(field.bounds.height * 2, 48)
+                if (gapAbove in -4..aboveLimit &&
+                    bounds.horizontalOverlap(field.bounds) >= minOf(bounds.width, field.bounds.width) * 3 / 10
+                ) {
+                    if (bestAbove == null || gapAbove < bestAbove!!.first) bestAbove = gapAbove to candidate.label
+                }
+                val gapLeft = field.bounds.left - bounds.right
+                val leftLimit = maxOf(field.bounds.width, 48)
+                if (gapLeft in -4..leftLimit &&
+                    bounds.verticalOverlap(field.bounds) >= minOf(bounds.height, field.bounds.height) * 3 / 10
+                ) {
+                    if (bestLeft == null || gapLeft < bestLeft!!.first) bestLeft = gapLeft to candidate.label
+                }
+            }
+            return bestAbove?.second ?: bestLeft?.second ?: ""
+        }
+
+        fun annotate(node: ObserveSnapshot, inheritedSection: String): String {
+            var section = if (node.isHeading && node.hasLabel) node.label else inheritedSection
+            if (node.isEditable) sectionByNode[node] = section
+            val children = node.children
+            for (child in children) {
+                section = annotate(child, section)
+                if (child.isEditable) {
+                    associatedByNode[child] = siblingLabelOf(child, children)
+                }
+            }
+            return section
+        }
+
+        run {
+            var section = ""
+            for (root in roots) {
+                section = annotate(root, section)
+                if (root.isEditable) {
+                    sectionByNode[root] = section
+                    associatedByNode[root] = siblingLabelOf(root, roots)
+                }
+            }
+        }
+
         fun markSubtree(node: ObserveSnapshot) {
             absorbed.add(node)
             node.children.forEach(::markSubtree)
@@ -124,7 +187,18 @@ object ObserveTreeCompactor {
                 mergeLabelsUnder(node, parts)
                 // A container with no usable bounds cannot be tapped, but its children can.
                 if (!node.bounds.isEmpty) {
-                    drafts.add(Draft(node, labelOf(node, parts.joinToString(MERGE_SEPARATOR))))
+                    val associated = associatedByNode[node].orEmpty()
+                    val section = sectionByNode[node].orEmpty()
+                    var label = labelOf(node, parts.joinToString(MERGE_SEPARATOR), associated)
+                    // An editable whose only name came from its sibling label reads better with
+                    // its section in front ("Billing Email"): the prompt then distinguishes two
+                    // identically-labelled fields the same way the matcher does.
+                    if (node.isEditable && associated.isNotBlank() && section.isNotBlank() &&
+                        label == associated && !associated.contains(section, ignoreCase = true)
+                    ) {
+                        label = "$section $associated"
+                    }
+                    drafts.add(Draft(node, label.take(MAX_LABEL_CHARS), associated, section))
                 }
                 node.children.forEach(::collect)
                 return
@@ -174,7 +248,10 @@ object ObserveTreeCompactor {
                 tooltip = snapshot.tooltip,
                 platformIndex = snapshot.platformIndex,
                 markup = markupOf(id, role, snapshot, draft.label),
-                isFocused = snapshot.isFocused
+                isFocused = snapshot.isFocused,
+                hintText = snapshot.hintText,
+                associatedLabel = draft.associatedLabel,
+                sectionLabel = draft.sectionLabel
             )
         }
 
@@ -213,8 +290,12 @@ object ObserveTreeCompactor {
         return count
     }
 
-    private fun labelOf(node: ObserveSnapshot, merged: String): String {
-        val candidate = merged.ifBlank { node.paneTitle }
+    private fun labelOf(node: ObserveSnapshot, merged: String, associated: String = ""): String {
+        // An editable with no text of its own is still nameable: its associated label first,
+        // then the placeholder hint the platform shows inside the empty field.
+        val candidate = merged.ifBlank { associated }
+            .ifBlank { node.hintText }
+            .ifBlank { node.paneTitle }
             .ifBlank { node.tooltip }
             .ifBlank { node.viewId.substringAfterLast('/').replace('_', ' ') }
             .trim()
@@ -234,7 +315,11 @@ object ObserveTreeCompactor {
         val checked = if (node.isCheckable) " checked=${node.isChecked}" else ""
         val enabled = if (!node.isEnabled) " enabled=false" else ""
         val focused = if (node.isFocused) " focused=true" else ""
-        return "<$role id=$id $attribute='${escape(label)}'$checked$enabled$focused>"
+        // The placeholder is part of a field's identity when the label does not already say it.
+        val hint = if (role == "input" && node.hintText.isNotBlank() &&
+            !label.contains(node.hintText, ignoreCase = true)
+        ) " hint='${escape(node.hintText.take(60))}'" else ""
+        return "<$role id=$id $attribute='${escape(label)}'$hint$checked$enabled$focused>"
     }
 
     /** Keeps the markup well-formed when a screen contains quotes, tags or newlines. */
@@ -260,5 +345,10 @@ object ObserveTreeCompactor {
         return score
     }
 
-    private data class Draft(val snapshot: ObserveSnapshot, val label: String)
+    private data class Draft(
+        val snapshot: ObserveSnapshot,
+        val label: String,
+        val associatedLabel: String = "",
+        val sectionLabel: String = ""
+    )
 }

@@ -1,5 +1,6 @@
 package com.aniob.app.ui
 
+import android.os.SystemClock
 import com.aniob.core.domain.*
 import com.aniob.app.background.AniobForegroundService
 import com.aniob.app.service.AniobAccessibilityService
@@ -52,7 +53,11 @@ internal suspend fun AniobViewModel.dispatchActionSync(
     expectedTreeHash: String? = null,
     waitForIdle: Boolean = true
 ): StepPipeline.DispatchOutcome {
-    if (waitForIdle) AniobWaitForIdle.waitForIdle(fast = activeRunMode.fastIdleWait)
+    if (waitForIdle) {
+        val idleStarted = SystemClock.uptimeMillis()
+        AniobWaitForIdle.waitForIdle(fast = activeRunMode.fastIdleWait)
+        app.researchTelemetry.recordStage("IDLE_WAIT", SystemClock.uptimeMillis() - idleStarted)
+    }
     if (accessibility == null) return StepPipeline.DispatchOutcome(false, "Accessibility service unavailable")
     val deferred = CompletableDeferred<Boolean>()
     var origin: AniobScreenState? = null
@@ -63,6 +68,11 @@ internal suspend fun AniobViewModel.dispatchActionSync(
         onTargetRejected = { rejection = it }
     ) { success -> deferred.complete(success) }
     val accepted = withTimeoutOrNull(SWIPE_CALLBACK_TIMEOUT_SECONDS * 1000L) { deferred.await() }
+    // Service-side stage splits (resolve / node action / gesture / focus / commit) for this
+    // dispatch; durations only, recorded by the service during the tracked execution above.
+    accessibility.consumeLastActionTimings().forEach { (stage, ms) ->
+        app.researchTelemetry.recordStage(stage, ms)
+    }
     return StepPipeline.DispatchOutcome(accepted == true,
         reason = rejection?.reason ?: when (accepted) {
             null -> "Android dispatch callback timed out"
@@ -102,6 +112,7 @@ internal suspend fun AniobViewModel.executeVerifyAndRecover(
         tap = action as? AniobAction.Tap,
         tapTarget = dispatch.tapTarget
     )
+    app.researchTelemetry.recordStage("VERIFY", fast.elapsedMs)
     val screenAfter = fast.screen ?: accessibility?.captureCurrentScreenState() ?: currentScreen
     val verification = DeterministicVerifier.verify(action, origin, screenAfter, resolvedNode = dispatch.tapTarget)
     return VerifiedStep(screenAfter, action, verification, false)
@@ -251,7 +262,8 @@ internal suspend fun AniobViewModel.scrollRecoverAndRetry(
         "AniobViewModel",
         "Scroll-until-found revealed node ${revealedNode.id} after ${scrollResult.swipes} swipes"
     )
-    val dispatch = dispatchActionSync(service, retryAction)
+    // revealedScreen was captured by the scroll search moments ago: no idle wait on top of it.
+    val dispatch = dispatchActionSync(service, retryAction, waitForIdle = false)
     if (!dispatch.dispatched) return VerifiedStep(revealedScreen, retryAction, rejectedDispatch(dispatch), true)
     val origin = dispatch.tapOrigin ?: revealedScreen
     val retryWait = FastVerify.await(
@@ -264,6 +276,7 @@ internal suspend fun AniobViewModel.scrollRecoverAndRetry(
         tap = retryAction as? AniobAction.Tap,
         tapTarget = dispatch.tapTarget
     )
+    app.researchTelemetry.recordStage("VERIFY", retryWait.elapsedMs)
     val screenAfter = retryWait.screen ?: service.captureCurrentScreenState()
     val verification = DeterministicVerifier.verify(retryAction, origin, screenAfter, resolvedNode = dispatch.tapTarget)
     return VerifiedStep(screenAfter, retryAction, verification, true)

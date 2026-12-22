@@ -6,6 +6,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -22,7 +23,11 @@ import android.view.accessibility.AccessibilityWindowInfo
 
 import com.aniob.core.execution.AniobActionExecutor
 import com.aniob.core.execution.DispatchCommand
+import com.aniob.core.grounding.AniobGroundingResolver
 import com.aniob.core.optimizer.AniobTokenOptimizer
+import com.aniob.core.perception.ActionTargetResolver
+import com.aniob.core.perception.FieldFocusPolicy
+import com.aniob.core.perception.TextCommitGuard
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -56,8 +61,21 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         /** Hard cap on references retained from one compact pass (prompt nodes are <= 60). */
         private const val MAX_COMPACT_REFS = 400
 
-        /** Time between focusing a field and committing text into it (the IME re-layout). */
-        private const val FOCUS_SETTLE_MS = 100L
+        /**
+         * Focus-confirmation polling for text entry: checks run on this cadence and the commit
+         * happens on the first check that sees the intended field focused — no fixed settle
+         * delay, and no commit at all when focus is never confirmed (the cap below).
+         */
+        private const val FOCUS_POLL_MS = 25L
+
+        /** Bounded wait for a field to confirm input focus before typing is refused. */
+        private const val FOCUS_WAIT_CAP_MS = 1200L
+
+        /** Bounded wait for an entry tap to produce a newly focused editor. */
+        private const val ENTRY_FOCUS_WAIT_CAP_MS = 1500L
+
+        /** Ancestor hops allowed when looking for the clickable owner of a grounded label. */
+        private const val MAX_ANCESTOR_HOPS = 6
 
         /** Bounds on the scrollable-container walk used by the pre-observe scroll. */
         private const val SCROLL_SEARCH_DEPTH = 12
@@ -157,6 +175,29 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
     private val serviceScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     @Volatile private var contentChangedSinceLastStep: Boolean = true
     @Volatile private var lastScreenState: AniobScreenState? = null
+
+    /**
+     * Per-stage durations (ms) of the most recent tracked dispatch — RESOLVE, NODE_ACTION,
+     * GESTURE, FOCUS_READY, TEXT_COMMIT. Timings only: no typed values, field contents or
+     * screen text ever enter this map. Read (and cleared) by the ViewModel after each dispatch
+     * into the research telemetry's stage samples.
+     */
+    @Volatile private var lastStageTimings: Map<String, Long> = emptyMap()
+    private val stageTimingLock = Any()
+
+    private fun recordStageTiming(stage: String, startedUptimeMs: Long) {
+        val elapsed = (SystemClock.uptimeMillis() - startedUptimeMs).coerceAtLeast(0L)
+        synchronized(stageTimingLock) {
+            lastStageTimings = lastStageTimings.toMutableMap().apply { put(stage, elapsed) }
+        }
+    }
+
+    /** Stage timings of the last dispatch; clears the buffer so stages never leak across steps. */
+    fun consumeLastActionTimings(): Map<String, Long> = synchronized(stageTimingLock) {
+        val taken = lastStageTimings
+        lastStageTimings = emptyMap()
+        taken
+    }
 
     /**
      * Class name of the last `TYPE_WINDOW_STATE_CHANGED` event, i.e. the activity or dialog that
@@ -629,6 +670,11 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
             node.paneTitle?.toString().orEmpty().sanitizeForXml()
         } else ""
         val isHeading = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) node.isHeading else false
+        // Placeholder hint of an editable field (API 26+); part of the field's identity when the
+        // platform exposes it, never fabricated when it does not.
+        val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString().orEmpty().sanitizeForXml()
+        } else ""
 
         val interactive = node.isClickable || node.isCheckable || node.isEditable || node.isScrollable
         val keep = interactive || text.isNotBlank() || description.isNotBlank() ||
@@ -704,7 +750,10 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         tooltip = tooltip,
         markup = markup,
         isFocused = isFocused,
-        isCheckable = isCheckable
+        isCheckable = isCheckable,
+        hintText = hintText,
+        associatedLabel = associatedLabel,
+        sectionLabel = sectionLabel
     )
 
     /**
@@ -714,47 +763,154 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
      * a recycled handle, a non-clickable label) returns false so the caller falls back to the
      * coordinate gesture.
      */
+    /**
+     * True when the actual tap point (or the node's centre when no point is given) is covered by
+     * a window above the node's own window — including the input-method window, which is checked
+     * regardless of list order. A node with only a sliver visible is occluded for tapping
+     * purposes: some-visible is not tappable.
+     */
     private fun isNodeOccluded(node: AccessibilityNodeInfo, tapPoint: Pair<Int, Int>? = null): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return false
-        val wins = try { windows } catch (ex: IllegalStateException) { null } catch (ex: SecurityException) { null } ?: return false
-        val nodeWindowId = node.windowId
-        val nodeRect = Rect()
-        node.getBoundsInScreen(nodeRect)
-        for (w in wins) {
-            if (w.id == nodeWindowId) break
-            if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
-                w.type == AccessibilityWindowInfo.TYPE_SYSTEM ||
-                w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                val winRect = Rect()
-                w.getBoundsInScreen(winRect)
-                if (if (tapPoint == null) Rect.intersects(winRect, nodeRect)
-                    else winRect.contains(tapPoint.first, tapPoint.second)) {
-                    return true
-                }
+        val wins = try { windows } catch (_: IllegalStateException) { null } catch (_: SecurityException) { null } ?: return false
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val px = tapPoint?.first ?: rect.centerX()
+        val py = tapPoint?.second ?: rect.centerY()
+        val nodeIndex = wins.indexOfFirst { it.id == node.windowId }
+        for ((index, window) in wins.withIndex()) {
+            if (window.id == node.windowId) continue
+            val winRect = Rect()
+            window.getBoundsInScreen(winRect)
+            if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                if (winRect.contains(px, py)) return true
+                continue
+            }
+            val aboveNode = nodeIndex < 0 || index < nodeIndex
+            if (!aboveNode) continue
+            if (window.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                window.type == AccessibilityWindowInfo.TYPE_SYSTEM
+            ) {
+                if (winRect.contains(px, py)) return true
             }
         }
         return false
     }
 
-    private fun performNodeAction(nodeId: Int?, action: Int): Boolean {
-        if (nodeId == null) return false
-        val node = currentObservedNode(nodeId) ?: return false
-        if (isNodeOccluded(node)) {
-            Log.w(TAG, "performNodeAction on nodeId=$nodeId aborted: occluded by higher window (B-3)")
-            return false
+    /** Bounds of the visible input-method window, or null when no keyboard is up. */
+    private fun imeWindowRect(): AniobRect? {
+        val wins = try { windows } catch (_: IllegalStateException) { null } catch (_: SecurityException) { null }
+            ?: return null
+        val ime = wins.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } ?: return null
+        val rect = Rect()
+        ime.getBoundsInScreen(rect)
+        if (rect.isEmpty) return null
+        return AniobRect(rect.left, rect.top, rect.right, rect.bottom)
+    }
+
+    private enum class NodeActionOutcome { DONE, NOT_CAPABLE, PERFORM_FAILED, OCCLUDED, STALE }
+
+    private fun performNodeAction(nodeId: Int?, action: Int): Boolean =
+        performNodeActionDetailed(nodeId, action) == NodeActionOutcome.DONE
+
+    /**
+     * Runs [action] on the retained node behind [nodeId] and reports exactly what happened, so
+     * the caller can decide whether a second (gesture) channel is safe:
+     * - [NodeActionOutcome.DONE] — the action ran and was accepted;
+     * - [NodeActionOutcome.NOT_CAPABLE] — nothing ran (no handle, or neither the node nor a
+     *   bounded clickable ancestor can perform it): a gesture is the first actual act;
+     * - [NodeActionOutcome.PERFORM_FAILED] — the action ran but was refused: it may have
+     *   landed anyway, so a fallback must pass the outward/stateful gate;
+     * - [NodeActionOutcome.OCCLUDED] — refused because the tap point is covered; nothing ran,
+     *   but a gesture there would hit the covering window instead;
+     * - [NodeActionOutcome.STALE] — the retained handle no longer refreshes.
+     *
+     * When the grounded node itself cannot act (a label inside a clickable parent), the nearest
+     * capable ancestor within [MAX_ANCESTOR_HOPS] acts instead — unless it is a whole-screen
+     * container, which is never a legitimate actor for a specific control.
+     */
+    private fun performNodeActionDetailed(nodeId: Int?, action: Int): NodeActionOutcome {
+        if (nodeId == null) return NodeActionOutcome.NOT_CAPABLE
+        val node = currentObservedNode(nodeId) ?: return NodeActionOutcome.STALE
+        val fresh = try { node.refresh() } catch (_: IllegalStateException) { false }
+        if (!fresh) return NodeActionOutcome.STALE
+        if (!node.isEnabled || !node.isVisibleToUser) return NodeActionOutcome.NOT_CAPABLE
+
+        val capable = when (action) {
+            AccessibilityNodeInfo.ACTION_CLICK -> node.isClickable
+            AccessibilityNodeInfo.ACTION_LONG_CLICK -> node.isLongClickable
+            else -> true
         }
-        return try {
-            val capable = when (action) {
-                AccessibilityNodeInfo.ACTION_CLICK -> node.isClickable
-                AccessibilityNodeInfo.ACTION_LONG_CLICK -> node.isLongClickable
-                else -> true
+        if (capable && com.aniob.core.perception.ObserveDispatchPolicy.preferNodeAction(nodeId, true, node.isEnabled)) {
+            if (isNodeOccluded(node)) {
+                Log.w(TAG, "performNodeAction on nodeId=$nodeId aborted: tap point occluded (B-3)")
+                return NodeActionOutcome.OCCLUDED
             }
-            com.aniob.core.perception.ObserveDispatchPolicy
-                .preferNodeAction(nodeId, capable, node.isEnabled) && node.performAction(action)
+            val started = SystemClock.uptimeMillis()
+            val performed = try {
+                node.performAction(action)
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "performAction($action) on id=$nodeId failed: ${e.message}")
+                false
+            }
+            recordStageTiming("NODE_ACTION", started)
+            return if (performed) NodeActionOutcome.DONE else NodeActionOutcome.PERFORM_FAILED
+        }
+        if (action != AccessibilityNodeInfo.ACTION_CLICK &&
+            action != AccessibilityNodeInfo.ACTION_LONG_CLICK
+        ) {
+            return NodeActionOutcome.NOT_CAPABLE
+        }
+        // Bounded ancestor traversal: the clickable owner of a grounded label acts for it.
+        val obtained = ArrayList<AccessibilityNodeInfo>()
+        var actor: AccessibilityNodeInfo? = null
+        var current = try { node.parent } catch (_: IllegalStateException) { null }
+        var hops = 0
+        while (current != null && hops++ < MAX_ANCESTOR_HOPS) {
+            obtained.add(current)
+            val actorCapable = try {
+                when (action) {
+                    AccessibilityNodeInfo.ACTION_CLICK -> current.isClickable
+                    else -> current.isLongClickable
+                } && current.isEnabled && current.isVisibleToUser
+            } catch (_: IllegalStateException) {
+                false
+            }
+            if (actorCapable) {
+                if (!isOversizedActor(current)) actor = current
+                break
+            }
+            current = try { current.parent } catch (_: IllegalStateException) { null }
+        }
+        if (actor == null) {
+            obtained.forEach(::recycleQuietly)
+            return NodeActionOutcome.NOT_CAPABLE
+        }
+        if (isNodeOccluded(actor)) {
+            Log.w(TAG, "performNodeAction on nodeId=$nodeId aborted: ancestor tap point occluded (B-3)")
+            obtained.forEach(::recycleQuietly)
+            return NodeActionOutcome.OCCLUDED
+        }
+        val started = SystemClock.uptimeMillis()
+        val performed = try {
+            actor.performAction(action)
         } catch (e: Exception) {
             Log.w(TAG, "performAction($action) on id=$nodeId failed: ${e.message}")
             false
         }
+        recordStageTiming("NODE_ACTION", started)
+        obtained.forEach(::recycleQuietly)
+        return if (performed) NodeActionOutcome.DONE else NodeActionOutcome.PERFORM_FAILED
+    }
+
+    /** Whole-screen-ish containers are never the actor for a specific grounded control. */
+    private fun isOversizedActor(node: AccessibilityNodeInfo): Boolean {
+        val metrics = resources.displayMetrics
+        val screenArea = metrics.widthPixels.toLong() * metrics.heightPixels.toLong()
+        if (screenArea <= 0L) return false
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val area = rect.width().toLong() * rect.height().toLong()
+        return area > screenArea * 3 / 5
     }
 
     /** The live node behind the most recent compact id, when one was retained. */
@@ -783,7 +939,8 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         list: MutableList<AniobNode>,
         depth: Int,
         clipBounds: AniobRect,
-        includeInvisible: Boolean
+        includeInvisible: Boolean,
+        sectionLabel: String = ""
     ) {
         if (depth > 75 || list.size >= 8000) return
 
@@ -803,6 +960,9 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
 
         val sanitizedText = node.text?.toString().orEmpty().sanitizeForXml()
         val sanitizedDesc = node.contentDescription?.toString().orEmpty().sanitizeForXml()
+        val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString().orEmpty().sanitizeForXml()
+        } else ""
 
         val nextClip = if (node.isScrollable) clippedBounds else clipBounds
 
@@ -826,10 +986,14 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
             errorText = errorText,
             isHeading = isHeading,
             paneTitle = paneTitle,
-            tooltip = tooltip
+            tooltip = tooltip,
+            hintText = hintText,
+            sectionLabel = sectionLabel
         )
         list.add(aniobNode)
 
+        // A heading governs the siblings that follow it (and their subtrees) until the next one.
+        var childSection = if (isHeading && sanitizedText.isNotBlank()) sanitizedText else sectionLabel
         for (i in 0 until node.childCount) {
             // Batched IPC hint: on API 33+ descendants can be prefetched
             val child = if (Build.VERSION.SDK_INT >= 33) {
@@ -837,7 +1001,10 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
             } else {
                 node.getChild(i)
             } ?: continue
-            traverseNodeBounded(child, list, depth + 1, nextClip, includeInvisible)
+            val childIsHeading = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) child.isHeading else false
+            val childText = child.text?.toString().orEmpty().sanitizeForXml()
+            traverseNodeBounded(child, list, depth + 1, nextClip, includeInvisible, childSection)
+            if (childIsHeading && childText.isNotBlank()) childSection = childText
             child.recycle()
         }
     }
@@ -981,7 +1148,10 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
             lastScreenState
         } ?: AniobScreenState(packageName = currentForegroundPackage().orEmpty())
 
-        if (expectedTreeHash != null || action is AniobAction.Tap) {
+        // InputText is excluded from this early gate: planDispatch below is its single authority
+        // (it resolves labels/containers/search entries to editors and surfaces field ambiguity
+        // explicitly, outcomes this generic check would collapse into a plain grounding miss).
+        if (action is AniobAction.Tap || (expectedTreeHash != null && action !is AniobAction.InputText)) {
             val target = action.semanticTarget()
             if (target != null && com.aniob.core.execution.AniobActionExecutor.resolveTarget(action, liveScreen) == null) {
                 val rejection = if (action is AniobAction.Tap && TapEvidence.unavailableTarget(target, liveScreen) != null)
@@ -998,7 +1168,10 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         val width = displayMetrics.widthPixels
         val height = displayMetrics.heightPixels
 
-        when (val command = AniobActionExecutor.planDispatch(action, liveScreen, width, height)) {
+        val resolveStartedUptimeMs = SystemClock.uptimeMillis()
+        val plannedCommand = AniobActionExecutor.planDispatch(action, liveScreen, width, height)
+        recordStageTiming("RESOLVE", resolveStartedUptimeMs)
+        when (val command = plannedCommand) {
             is DispatchCommand.TapAt -> {
                 val target = command.nodeId?.let(liveScreen::findNodeById)
                 if (target == null || !TapEvidence.isActionable(target, liveScreen)) {
@@ -1023,23 +1196,50 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
                     }
                 }
                 spotlightOverlay.flash(command.x.toFloat(), command.y.toFloat())
-                // Node action first (a retained handle from the compact observation), gesture at
-                // the recorded centre as the fallback.
+                // Node action first (a retained handle from the compact observation). The gesture
+                // fallback is re-grounded against the current hierarchy and is refused whenever
+                // the first channel may already have fired on an outward or toggle control —
+                // a second tap there would duplicate or undo the action.
                 onTapDispatch(liveScreen.copy(windowEventSeq = windowEventSequence(),
-                    interactionStartUptimeMs = android.os.SystemClock.uptimeMillis()), target)
-                if (performNodeAction(command.nodeId, AccessibilityNodeInfo.ACTION_CLICK)) {
-                    callback(true)
-                } else {
-                    dispatchTap(command.x.toFloat(), command.y.toFloat(), callback)
+                    interactionStartUptimeMs = SystemClock.uptimeMillis()), target)
+                when (performNodeActionDetailed(command.nodeId, AccessibilityNodeInfo.ACTION_CLICK)) {
+                    NodeActionOutcome.DONE -> callback(true)
+                    NodeActionOutcome.OCCLUDED -> {
+                        onTargetRejected(DispatchCommand.NoOp("target_unavailable: tap point is occluded"))
+                        callback(false)
+                    }
+                    NodeActionOutcome.NOT_CAPABLE, NodeActionOutcome.STALE ->
+                        fallbackTap(command, liveScreen, target, onTapDispatch, callback)
+                    NodeActionOutcome.PERFORM_FAILED -> {
+                        val label = target.associatedLabel.ifBlank { target.text.ifBlank { target.contentDescription } }
+                        if (target.isCheckable || AniobGroundingResolver.mayBeOutward(label, target.viewId)) {
+                            Log.w(TAG, "tap node action refused on '${command.targetDescription}'; " +
+                                "not repeating through a gesture (may already have fired)")
+                            callback(false)
+                        } else {
+                            fallbackTap(command, liveScreen, target, onTapDispatch, callback)
+                        }
+                    }
                 }
             }
 
             is DispatchCommand.LongPressAt -> {
                 spotlightOverlay.flash(command.x.toFloat(), command.y.toFloat())
-                if (performNodeAction(command.nodeId, AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
-                    callback(true)
-                } else {
-                    dispatchLongPress(command.x.toFloat(), command.y.toFloat(), command.durationMs, callback)
+                when (performNodeActionDetailed(command.nodeId, AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+                    NodeActionOutcome.DONE -> callback(true)
+                    NodeActionOutcome.OCCLUDED -> callback(false)
+                    NodeActionOutcome.NOT_CAPABLE, NodeActionOutcome.STALE ->
+                        dispatchLongPress(command.x.toFloat(), command.y.toFloat(), command.durationMs, callback)
+                    NodeActionOutcome.PERFORM_FAILED -> {
+                        // Same no-duplicate rule as taps: a refused long-press may have landed.
+                        val target = command.nodeId?.let(liveScreen::findNodeById)
+                        val label = target?.associatedLabel?.ifBlank { target.text.ifBlank { target.contentDescription } }
+                        if (target?.isCheckable == true || AniobGroundingResolver.mayBeOutward(label, target?.viewId)) {
+                            callback(false)
+                        } else {
+                            dispatchLongPress(command.x.toFloat(), command.y.toFloat(), command.durationMs, callback)
+                        }
+                    }
                 }
             }
 
@@ -1078,6 +1278,12 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         liveScreen: AniobScreenState,
         callback: (Boolean) -> Unit
     ) {
+        // A tap-to-focus entry (fake search bar): the node named here is not an editor. Tap it,
+        // observe which editor actually gains focus, and type only into that editor.
+        if (command.tapEntryNodeId != null) {
+            applyEntryTapThenType(command, liveScreen, callback)
+            return
+        }
         val cached = if (fastObservationEnabled) currentObservedNode(command.nodeId) else null
         if (cached != null) {
             applySetText(cached, command, callback)
@@ -1092,7 +1298,7 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
                 targetNode.bounds.right, targetNode.bounds.bottom
             )
             val viewId = targetNode.viewId
-            applySetTextFresh({ findFreshNode(viewId, bounds) }, command, callback)
+            applySetTextFresh({ findFreshNode(viewId, bounds) }, targetNode, command, callback)
         } finally {
             recycleQuietly(root)
         }
@@ -1105,90 +1311,324 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         (windowList ?: windows)?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
     } catch (_: IllegalStateException) { false } catch (_: SecurityException) { false }
 
+    /** Short side of the display in px, for same-field geometry tolerances. */
+    private fun screenShortSidePx(): Int {
+        val metrics = resources.displayMetrics
+        val short = minOf(metrics.widthPixels, metrics.heightPixels)
+        return if (short > 0) short else 1080
+    }
+
+    /** Lightweight core view of a live node, for identity comparisons (class/view-id/geometry). */
+    private fun AccessibilityNodeInfo.toCoreNode(): AniobNode {
+        val rect = Rect()
+        // A recycled/dead node keeps the zero rect: identity checks then see degenerate
+        // geometry and refuse the match, which is the safe outcome for a stale node.
+        try { getBoundsInScreen(rect) } catch (_: RuntimeException) { }
+        return AniobNode(
+            id = -1,
+            className = try { className?.toString().orEmpty() } catch (_: RuntimeException) { "" },
+            viewId = try { viewIdResourceName.orEmpty() } catch (_: RuntimeException) { "" },
+            bounds = AniobRect(rect.left, rect.top, rect.right, rect.bottom),
+            isClickable = try { isClickable } catch (_: RuntimeException) { false },
+            isEditable = try { isEditable } catch (_: RuntimeException) { false },
+            isEnabled = try { isEnabled } catch (_: RuntimeException) { false },
+            isVisibleToUser = try { isVisibleToUser } catch (_: RuntimeException) { false },
+            isPassword = try { isPassword } catch (_: RuntimeException) { false },
+            isFocused = hasInputFocus(this)
+        )
+    }
+
+    private fun isUsableEditable(node: AccessibilityNodeInfo): Boolean = try {
+        node.isEditable && node.isEnabled && node.isVisibleToUser
+    } catch (_: RuntimeException) {
+        false
+    }
+
     /**
-     * Commits [DispatchCommand.SetText] onto a field the way a person does it.
+     * The editable node currently holding input focus, or null. Ownership passes to the caller.
+     * Some containers hold focus while an editor child carries it, so the search descends a
+     * bounded distance into the focused subtree (never a whole-screen scan).
+     */
+    private fun focusedEditableNode(): AccessibilityNodeInfo? {
+        val root = try { rootInActiveWindow } catch (_: RuntimeException) { null } ?: return null
+        try {
+            val focused = try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } catch (_: RuntimeException) { null }
+                ?: return null
+            if (isUsableEditable(focused)) return focused
+            val found = findFocusedEditableDescendant(focused, depth = 0, budget = intArrayOf(40))
+            recycleQuietly(focused)
+            return found
+        } finally {
+            recycleQuietly(root)
+        }
+    }
+
+    private fun findFocusedEditableDescendant(
+        node: AccessibilityNodeInfo,
+        depth: Int,
+        budget: IntArray
+    ): AccessibilityNodeInfo? {
+        if (depth > 3) return null
+        for (i in 0 until node.childCount) {
+            if (budget[0]-- <= 0) return null
+            val child = try { node.getChild(i) } catch (_: RuntimeException) { null } ?: continue
+            if (isUsableEditable(child) && hasInputFocus(child)) return child
+            val nested = findFocusedEditableDescendant(child, depth + 1, budget)
+            if (nested != null) {
+                recycleQuietly(child)
+                return nested
+            }
+            recycleQuietly(child)
+        }
+        return null
+    }
+
+    /**
+     * Commits [DispatchCommand.SetText] onto a retained field handle.
      *
-     * Several apps ignore `ACTION_SET_TEXT` on a field that was never focused (the browser
-     * omnibox, the dialer's search box, contact form inputs), which is why "type the query" steps
-     * used to fail and then send the model hunting the field again. So: focus, click to raise the
-     * IME, give the field a moment, set the text, and — when the action says so — press the IME
-     * action so a search actually happens.
+     * The commit happens only after the intended field is observed holding input focus
+     * ([FieldFocusPolicy] over identity-checked re-resolutions) — never merely because time
+     * passed or a keyboard is visible: an IME can be up while a *different* field has focus,
+     * and typing then would land in the wrong box. Unconfirmed focus by the cap, or focus
+     * landing on another field, refuses the write and reports failure honestly.
      */
     private fun applySetText(
         node: AccessibilityNodeInfo,
         command: DispatchCommand.SetText,
         callback: (Boolean) -> Unit
     ) {
-        val alreadyFocused = hasInputFocus(node)
-        focusField(node, command)
-
-        var attempts = 0
-        fun checkAndCommit() {
-            attempts++
-            val fresh = try { node.refresh() } catch (ex: IllegalStateException) { false }
-            val focused = hasInputFocus(node)
-            val hasIme = hasInputMethodWindow()
-
-            if (fresh && (focused || hasIme || attempts >= 5)) {
-                commitText(node, command, callback)
-            } else if (attempts < 5) {
-                mainHandler.postDelayed({ checkAndCommit() }, 100L)
-            } else {
-                Log.w(TAG, "field not ready after 500ms on '${command.targetDescription}' (B-7)")
-                callback(false)
-            }
+        if (!isUsableEditable(node)) {
+            callback(false)
+            return
         }
-
-        if (alreadyFocused) {
-            checkAndCommit()
-        } else {
-            mainHandler.postDelayed({ checkAndCommit() }, 100L)
-        }
+        awaitFocusThenCommit(node.toCoreNode(), node, ownsTarget = false, command, callback)
     }
 
     /**
-     * Commits text on a node re-resolved inside the delay window; the handle is recycled here.
+     * Focus-confirm-then-commit loop for one text dispatch. [original] is the intended field's
+     * identity; [target] is a live handle to it. The actual write goes to a freshly obtained
+     * focused handle when the verdict is COMMIT, so a replaced editor is written only when it
+     * re-identifies as the same field — never a neighbour. Exactly one write is attempted
+     * ([TextCommitGuard]); uncertain delivery is reported, never retried through another path.
+     */
+    private fun awaitFocusThenCommit(
+        original: AniobNode,
+        target: AccessibilityNodeInfo,
+        ownsTarget: Boolean,
+        command: DispatchCommand.SetText,
+        callback: (Boolean) -> Unit
+    ) {
+        val guard = TextCommitGuard()
+        val startedAt = SystemClock.uptimeMillis()
+        var finished = false
+        fun finish(ok: Boolean) {
+            if (finished) return
+            finished = true
+            if (ownsTarget) recycleQuietly(target)
+            callback(ok)
+        }
+        fun commitOn(handle: AccessibilityNodeInfo) {
+            recordStageTiming("FOCUS_READY", startedAt)
+            val commitStarted = SystemClock.uptimeMillis()
+            val ok = commitTextGuarded(handle, command, guard)
+            recordStageTiming("TEXT_COMMIT", commitStarted)
+            if (handle !== target) recycleQuietly(handle)
+            finish(ok)
+        }
+        fun check() {
+            val focusedHandle = focusedEditableNode()
+            if (focusedHandle != null) {
+                when (FieldFocusPolicy.decide(original, focusedHandle.toCoreNode(), screenShortSidePx())) {
+                    FieldFocusPolicy.Verdict.COMMIT -> {
+                        commitOn(focusedHandle)
+                        return
+                    }
+                    FieldFocusPolicy.Verdict.ABORT_WRONG_FIELD -> {
+                        Log.w(TAG, "focus landed on a different field; refusing to type on '${command.targetDescription}'")
+                        recycleQuietly(focusedHandle)
+                        finish(false)
+                        return
+                    }
+                    FieldFocusPolicy.Verdict.WAIT, FieldFocusPolicy.Verdict.ABORT_LOST ->
+                        recycleQuietly(focusedHandle)
+                }
+            }
+            val targetFocused = try {
+                target.refresh() && hasInputFocus(target)
+            } catch (_: IllegalStateException) {
+                false
+            }
+            if (targetFocused) {
+                commitOn(target)
+                return
+            }
+            if (SystemClock.uptimeMillis() - startedAt >= FOCUS_WAIT_CAP_MS) {
+                Log.w(TAG, "input focus not confirmed on '${command.targetDescription}'; refusing to type (no write sent)")
+                finish(false)
+                return
+            }
+            mainHandler.postDelayed({ check() }, FOCUS_POLL_MS)
+        }
+
+        val alreadyFocused = try {
+            target.refresh() && hasInputFocus(target)
+        } catch (_: IllegalStateException) {
+            false
+        }
+        if (alreadyFocused) {
+            commitOn(target)
+            return
+        }
+        focusField(target)
+        check()
+    }
+
+    /**
+     * Commits text on a node re-resolved inside the focus window; the handle is recycled here.
      *
-     * The fallback path used to hand [applySetText] a node obtained from the live tree, which the
-     * caller recycled as soon as that call returned — so the delayed write ran on a recycled object
-     * on API 30-32 and reported false. Re-resolving after the settle keeps the handle ours.
+     * The re-resolved node must still re-identify as the intended field ([expected]) — same
+     * class/view-id, near-same geometry — and be a usable editor. A bounds-only match that now
+     * names a different widget after a transition is refused, never typed into.
      */
     private fun applySetTextFresh(
         locate: () -> AccessibilityNodeInfo?,
+        expected: AniobNode,
         command: DispatchCommand.SetText,
         callback: (Boolean) -> Unit
     ) {
         val probe = try { locate() } catch (_: Exception) { null }
-        val alreadyFocused = try { probe?.isFocused == true } catch (_: Exception) { false }
-        if (probe != null) focusField(probe, command)
-        val settle = if (alreadyFocused) 0L else FOCUS_SETTLE_MS
-        val work = Runnable {
-            val node = try { locate() } catch (_: Exception) { null }
-            if (node == null) {
-                Log.w(TAG, "field vanished before the commit on '${command.targetDescription}'")
-                callback(false)
-                return@Runnable
-            }
-            try { commitText(node, command, callback) } finally { recycleQuietly(node) }
+        if (probe == null) {
+            Log.w(TAG, "field vanished before the commit on '${command.targetDescription}'")
+            callback(false)
+            return
         }
-        if (settle == 0L) work.run() else mainHandler.postDelayed(work, settle)
+        if (!isUsableEditable(probe) ||
+            !ActionTargetResolver.sameField(expected, probe.toCoreNode(), screenShortSidePx())
+        ) {
+            Log.w(TAG, "re-resolved node is not the intended field on '${command.targetDescription}'; refusing to type")
+            recycleQuietly(probe)
+            callback(false)
+            return
+        }
+        awaitFocusThenCommit(expected, probe, ownsTarget = true, command, callback)
     }
 
-    private fun focusField(node: AccessibilityNodeInfo, command: DispatchCommand.SetText) {
-        try {
-            if (command.clearFirst) {
-                val clearArgs = Bundle()
-                clearArgs.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-                node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+    /**
+     * Tap-to-focus entry path: [DispatchCommand.SetText.tapEntryNodeId] names a tappable search
+     * entry, not an editor. Tapping it is expected to open the real editor and focus it; text
+     * is committed only to a newly focused, usable, non-protected editor in the expected app —
+     * never to the entry node, never to a field that already had focus, never on a timeout.
+     */
+    private fun applyEntryTapThenType(
+        command: DispatchCommand.SetText,
+        liveScreen: AniobScreenState,
+        callback: (Boolean) -> Unit
+    ) {
+        val entryNode = liveScreen.findNodeById(command.tapEntryNodeId ?: command.nodeId) ?: run {
+            callback(false)
+            return
+        }
+        val beforeHandle = focusedEditableNode()
+        val beforeCore = beforeHandle?.toCoreNode()
+        if (beforeHandle != null) recycleQuietly(beforeHandle)
+
+        val retained = if (fastObservationEnabled) currentObservedNode(entryNode.id) else null
+        val retainedFresh = retained?.let {
+            try { it.refresh() } catch (_: IllegalStateException) { false }
+        } == true
+        val handle = if (retainedFresh) retained else findFreshNode(
+            entryNode.viewId,
+            Rect(entryNode.bounds.left, entryNode.bounds.top, entryNode.bounds.right, entryNode.bounds.bottom)
+        )
+        if (handle == null) {
+            Log.w(TAG, "input entry vanished before its tap on '${command.targetDescription}'")
+            callback(false)
+            return
+        }
+        if (isNodeOccluded(handle)) {
+            Log.w(TAG, "input entry is occluded on '${command.targetDescription}'; not tapping")
+            if (!retainedFresh) recycleQuietly(handle)
+            callback(false)
+            return
+        }
+        val nodeActionOk = try {
+            handle.isClickable && handle.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } catch (_: RuntimeException) {
+            false
+        }
+        if (!nodeActionOk) {
+            val rect = Rect()
+            handle.getBoundsInScreen(rect)
+            if (!rect.isEmpty) {
+                // Gesture tap on the entry; the focus loop below judges whether it worked.
+                dispatchTap(rect.centerX().toFloat(), rect.centerY().toFloat()) { }
             }
-            if (!node.isFocused) {
-                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                // Only click when focus did not make it editable: a click on an omnibox-style widget
-                // can navigate instead of just raising the keyboard.
-                if (!node.isEditable) node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        if (!retainedFresh) recycleQuietly(handle)
+
+        val startedAt = SystemClock.uptimeMillis()
+        var finished = false
+        fun finish(ok: Boolean) {
+            if (finished) return
+            finished = true
+            callback(ok)
+        }
+        fun checkEntryFocus() {
+            val hand = focusedEditableNode()
+            if (hand != null) {
+                val core = hand.toCoreNode()
+                val isNew = beforeCore == null ||
+                    !ActionTargetResolver.sameField(beforeCore, core, screenShortSidePx())
+                val pkg = try { hand.packageName?.toString() } catch (_: RuntimeException) { null }
+                val pkgOk = liveScreen.packageName.isBlank() || pkg == liveScreen.packageName
+                when {
+                    hand.isPassword -> {
+                        Log.w(TAG, "entry tap focused a protected field; refusing to type")
+                        recycleQuietly(hand)
+                        finish(false)
+                        return
+                    }
+                    isNew && isUsableEditable(hand) && pkgOk -> {
+                        recordStageTiming("FOCUS_READY", startedAt)
+                        val commitStarted = SystemClock.uptimeMillis()
+                        val ok = commitTextGuarded(hand, command, TextCommitGuard())
+                        recordStageTiming("TEXT_COMMIT", commitStarted)
+                        recycleQuietly(hand)
+                        finish(ok)
+                        return
+                    }
+                    else -> recycleQuietly(hand)
+                }
+            }
+            if (SystemClock.uptimeMillis() - startedAt >= ENTRY_FOCUS_WAIT_CAP_MS) {
+                Log.w(TAG, "entry tap produced no newly focused editor on '${command.targetDescription}'; not typing")
+                finish(false)
+                return
+            }
+            mainHandler.postDelayed({ checkEntryFocus() }, FOCUS_POLL_MS)
+        }
+        checkEntryFocus()
+    }
+
+    /** Best-effort focus raise for [node]: ACTION_FOCUS, then a tap when that did not take. */
+    private fun focusField(node: AccessibilityNodeInfo) {
+        try {
+            if (hasInputFocus(node)) return
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            try { node.refresh() } catch (_: IllegalStateException) { }
+            if (!hasInputFocus(node)) {
+                // Some fields only take focus from a real tap (omnibox-style widgets).
+                val clicked = node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                if (!clicked) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (!rect.isEmpty) {
+                        dispatchTap(rect.centerX().toFloat(), rect.centerY().toFloat()) { }
+                    }
+                }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "focus on '${command.targetDescription}' failed: ${e.message}")
+            Log.w(TAG, "focus attempt failed: ${e.message}")
         }
     }
 
@@ -1210,32 +1650,76 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         }
     }
 
-    private fun commitText(
+    /**
+     * The single guarded write for one text dispatch. Returns true only when the platform
+     * accepted [DispatchCommand.SetText.text] AND the read-back (where safe to perform) agrees.
+     * An unconfirmed delivery is marked uncertain on the [guard] and reported as failure — the
+     * write is never repeated through the same or another path within this dispatch, because
+     * the text may already have landed; the next observation judges the real state.
+     */
+    private fun commitTextGuarded(
         node: AccessibilityNodeInfo,
         command: DispatchCommand.SetText,
-        callback: (Boolean) -> Unit
-    ) {
+        guard: TextCommitGuard
+    ): Boolean {
+        if (!guard.tryBegin()) return false
         try {
+            if (command.clearFirst && !node.isPassword) {
+                val clearArgs = Bundle()
+                clearArgs.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                // Preparatory clear: the guarded write below is the commit under test, and the
+                // read-back compares the end state, so a refused clear is not itself fatal.
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+            }
             val arguments = Bundle()
             arguments.putCharSequence(
                 AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                 command.text
             )
-            if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) {
-                Log.w(TAG, "ACTION_SET_TEXT rejected on '${command.targetDescription}'")
-                callback(false)
-                return
+            val delivered = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+            if (!delivered) {
+                guard.markUncertain()
+                Log.w(TAG, "ACTION_SET_TEXT not confirmed on '${command.targetDescription}'; " +
+                    "treating delivery as uncertain and not retrying")
+                return false
             }
+            guard.markDone()
             if (command.submit && !pressImeAction(node)) {
                 // The text is in; only the submit could not be delivered. The verifier judges the
                 // screen instead of the typing being replayed.
                 Log.w(TAG, "IME submit unavailable on '${command.targetDescription}'")
             }
-            callback(true)
+            return readBackMatches(node, command)
         } catch (e: Exception) {
+            guard.markUncertain()
             Log.w(TAG, "ACTION_SET_TEXT failed: ${e.message}")
-            callback(false)
+            return false
         }
+    }
+
+    /**
+     * Post-write read-back, used only to catch a definite mismatch. Protected fields are never
+     * read back (their contents must not enter logs, telemetry or verification text), and an
+     * unreadable field counts as neither match nor mismatch — the pipeline verifier judges it
+     * from the next observation either way.
+     */
+    private fun readBackMatches(node: AccessibilityNodeInfo, command: DispatchCommand.SetText): Boolean {
+        if (node.isPassword) return true
+        val refreshed = try { node.refresh() } catch (_: IllegalStateException) { false }
+        if (!refreshed) return true
+        val actual = try { node.text?.toString() } catch (_: RuntimeException) { null } ?: return true
+        val normActual = actual.filterNot { it.isWhitespace() }
+        val normExpected = command.text.filterNot { it.isWhitespace() }
+        if (normExpected.isEmpty()) return true
+        val matches = if (command.clearFirst) {
+            normActual == normExpected || normActual.endsWith(normExpected)
+        } else {
+            normActual.contains(normExpected)
+        }
+        if (!matches) {
+            Log.w(TAG, "text read-back mismatch on '${command.targetDescription}'; reporting failure without rewriting")
+        }
+        return matches
     }
 
     /**
@@ -1587,20 +2071,70 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         }, null)
     }
 
+    /**
+     * Gesture fallback for a tap whose node action could not run: the point is re-grounded
+     * against the CURRENT hierarchy first ([AniobGroundingResolver.pickTapFallback] — smallest
+     * safe control containing the point, still the intended control or its kin, never an
+     * outward/stateful repeat, never under the keyboard). Nothing qualifying means no gesture
+     * at all: the failure is reported honestly instead of tapping whatever happens to be there.
+     */
+    private fun fallbackTap(
+        command: DispatchCommand.TapAt,
+        liveScreen: AniobScreenState,
+        intended: AniobNode,
+        onTapDispatch: (AniobScreenState, AniobNode) -> Unit,
+        callback: (Boolean) -> Unit
+    ) {
+        val metrics = resources.displayMetrics
+        val imeRect = imeWindowRect()
+        val picked = AniobGroundingResolver.pickTapFallback(
+            x = command.x,
+            y = command.y,
+            screenWidth = metrics.widthPixels,
+            screenHeight = metrics.heightPixels,
+            nodes = liveScreen.nodes,
+            intended = intended,
+            imeRect = imeRect
+        )
+        if (picked == null) {
+            Log.w(TAG, "tap fallback refused: no safe control re-grounded at (${command.x}, ${command.y}) " +
+                "for '${command.targetDescription}'")
+            callback(false)
+            return
+        }
+        // The picked control is what will actually be tapped; verification judges that one.
+        onTapDispatch(
+            liveScreen.copy(
+                windowEventSeq = windowEventSequence(),
+                interactionStartUptimeMs = SystemClock.uptimeMillis()
+            ),
+            picked
+        )
+        dispatchTap(command.x.toFloat(), command.y.toFloat(), callback)
+    }
+
     private fun dispatchTap(x: Float, y: Float, callback: (Boolean) -> Unit) {
+        val started = SystemClock.uptimeMillis()
         val path = Path()
         path.moveTo(x, y)
         val stroke = GestureDescription.StrokeDescription(path, 0, 50)
         val builder = GestureDescription.Builder().addStroke(stroke)
+        var reported = false
+        fun report(ok: Boolean) {
+            if (reported) return
+            reported = true
+            recordStageTiming("GESTURE", started)
+            callback(ok)
+        }
         val accepted = dispatchGesture(builder.build(), object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
-                callback(true)
+                report(true)
             }
             override fun onCancelled(gestureDescription: GestureDescription?) {
-                callback(false)
+                report(false)
             }
         }, null)
-        if (!accepted) callback(false)
+        if (!accepted) report(false)
     }
 
     private fun findAccessibilityNodeByBounds(root: AccessibilityNodeInfo, targetRect: AniobRect): AccessibilityNodeInfo? {
