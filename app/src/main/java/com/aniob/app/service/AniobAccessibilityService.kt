@@ -848,7 +848,7 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
             val started = SystemClock.uptimeMillis()
             val performed = try {
                 node.performAction(action)
-            } catch (e: Exception) {
+            } catch (e: RuntimeException) {
                 Log.w(TAG, "performAction($action) on id=$nodeId failed: ${e.message}")
                 false
             }
@@ -1320,24 +1320,26 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
     /** Lightweight core view of a live node, for identity comparisons (class/view-id/geometry). */
     private fun AccessibilityNodeInfo.toCoreNode(): AniobNode {
         val rect = Rect()
-        try { getBoundsInScreen(rect) } catch (_: Exception) { }
+        // A recycled/dead node keeps the zero rect: identity checks then see degenerate
+        // geometry and refuse the match, which is the safe outcome for a stale node.
+        try { getBoundsInScreen(rect) } catch (_: RuntimeException) { }
         return AniobNode(
             id = -1,
-            className = try { className?.toString().orEmpty() } catch (_: Exception) { "" },
-            viewId = try { viewIdResourceName.orEmpty() } catch (_: Exception) { "" },
+            className = try { className?.toString().orEmpty() } catch (_: RuntimeException) { "" },
+            viewId = try { viewIdResourceName.orEmpty() } catch (_: RuntimeException) { "" },
             bounds = AniobRect(rect.left, rect.top, rect.right, rect.bottom),
-            isClickable = try { isClickable } catch (_: Exception) { false },
-            isEditable = try { isEditable } catch (_: Exception) { false },
-            isEnabled = try { isEnabled } catch (_: Exception) { false },
-            isVisibleToUser = try { isVisibleToUser } catch (_: Exception) { false },
-            isPassword = try { isPassword } catch (_: Exception) { false },
+            isClickable = try { isClickable } catch (_: RuntimeException) { false },
+            isEditable = try { isEditable } catch (_: RuntimeException) { false },
+            isEnabled = try { isEnabled } catch (_: RuntimeException) { false },
+            isVisibleToUser = try { isVisibleToUser } catch (_: RuntimeException) { false },
+            isPassword = try { isPassword } catch (_: RuntimeException) { false },
             isFocused = hasInputFocus(this)
         )
     }
 
     private fun isUsableEditable(node: AccessibilityNodeInfo): Boolean = try {
         node.isEditable && node.isEnabled && node.isVisibleToUser
-    } catch (_: Exception) {
+    } catch (_: RuntimeException) {
         false
     }
 
@@ -1347,9 +1349,9 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
      * bounded distance into the focused subtree (never a whole-screen scan).
      */
     private fun focusedEditableNode(): AccessibilityNodeInfo? {
-        val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: return null
+        val root = try { rootInActiveWindow } catch (_: RuntimeException) { null } ?: return null
         try {
-            val focused = try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } catch (_: Exception) { null }
+            val focused = try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } catch (_: RuntimeException) { null }
                 ?: return null
             if (isUsableEditable(focused)) return focused
             val found = findFocusedEditableDescendant(focused, depth = 0, budget = intArrayOf(40))
@@ -1368,7 +1370,7 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         if (depth > 3) return null
         for (i in 0 until node.childCount) {
             if (budget[0]-- <= 0) return null
-            val child = try { node.getChild(i) } catch (_: Exception) { null } ?: continue
+            val child = try { node.getChild(i) } catch (_: RuntimeException) { null } ?: continue
             if (isUsableEditable(child) && hasInputFocus(child)) return child
             val nested = findFocusedEditableDescendant(child, depth + 1, budget)
             if (nested != null) {
@@ -1550,7 +1552,7 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         }
         val nodeActionOk = try {
             handle.isClickable && handle.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        } catch (_: Exception) {
+        } catch (_: RuntimeException) {
             false
         }
         if (!nodeActionOk) {
@@ -1576,7 +1578,7 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
                 val core = hand.toCoreNode()
                 val isNew = beforeCore == null ||
                     !ActionTargetResolver.sameField(beforeCore, core, screenShortSidePx())
-                val pkg = try { hand.packageName?.toString() } catch (_: Exception) { null }
+                val pkg = try { hand.packageName?.toString() } catch (_: RuntimeException) { null }
                 val pkgOk = liveScreen.packageName.isBlank() || pkg == liveScreen.packageName
                 when {
                     hand.isPassword -> {
@@ -1704,7 +1706,7 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         if (node.isPassword) return true
         val refreshed = try { node.refresh() } catch (_: IllegalStateException) { false }
         if (!refreshed) return true
-        val actual = try { node.text?.toString() } catch (_: Exception) { null } ?: return true
+        val actual = try { node.text?.toString() } catch (_: RuntimeException) { null } ?: return true
         val normActual = actual.filterNot { it.isWhitespace() }
         val normExpected = command.text.filterNot { it.isWhitespace() }
         if (normExpected.isEmpty()) return true
