@@ -1167,7 +1167,10 @@ class AniobAccessibilityService : AccessibilityService(), AniobScreenCaptureSour
         val width = displayMetrics.widthPixels
         val height = displayMetrics.heightPixels
 
-        when (val command = AniobActionExecutor.planDispatch(action, liveScreen, width, height)) {
+        val resolveStartedUptimeMs = SystemClock.uptimeMillis()
+        val plannedCommand = AniobActionExecutor.planDispatch(action, liveScreen, width, height)
+        recordStageTiming("RESOLVE", resolveStartedUptimeMs)
+        when (val command = plannedCommand) {
             is DispatchCommand.TapAt -> {
                 val target = command.nodeId?.let(liveScreen::findNodeById)
                 if (target == null || !TapEvidence.isActionable(target, liveScreen)) {
