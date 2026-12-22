@@ -49,7 +49,13 @@ data class ResearchRun(
     val messageDelayMs: Long = 0L,
     val questionsBeforeStart: Int = 0,
     val fastSkippedSteps: Int = 0,
-    val featureMask: Int? = null
+    val featureMask: Int? = null,
+    /**
+     * Per-stage latency summary for this run: `OBSERVE=12/20/35;n=3;VERIFY=…` (p50/p90/p95 in
+     * ms, then sample count per stage). Timings only — never typed values, field contents,
+     * passwords, OTPs or screen text. Empty on runs recorded before stage instrumentation.
+     */
+    val stageLatencyMs: String = ""
 ) {
 
     val isCombination: Boolean get() = featureMask?.let { Integer.bitCount(it) > 1 } == true
@@ -85,7 +91,8 @@ data class ResearchRun(
         replayDiverged.toString(),
         setupLatencyMs.toString(),
         CsvCodec.escape(runId), outcomeCategory.name, originalOutcomeCategory.name,
-        userCorrected.toString(), messageDelayMs.toString(), questionsBeforeStart.toString(), fastSkippedSteps.toString(), featureMask?.toString().orEmpty()
+        userCorrected.toString(), messageDelayMs.toString(), questionsBeforeStart.toString(), fastSkippedSteps.toString(), featureMask?.toString().orEmpty(),
+        CsvCodec.escape(stageLatencyMs)
     ).joinToString(CsvCodec.DELIMITER.toString())
 
     companion object {
@@ -96,9 +103,10 @@ data class ResearchRun(
                 "burst_members_run,bursts_suspended,shortcut_attempted,shortcut_degraded," +
                 "shortcut_fail_reason,skill_id,remember_replay_actions,fastpath_steps," +
                 "replay_validated,replay_diverged,setup_latency_ms," +
-                "run_id,outcome_category,original_outcome_category,user_corrected,message_delay_ms,questions_before_start,fast_skipped_steps,feature_mask"
+                "run_id,outcome_category,original_outcome_category,user_corrected,message_delay_ms,questions_before_start,fast_skipped_steps,feature_mask,stage_latency_ms"
 
-        const val COLUMN_COUNT = 37
+        const val COLUMN_COUNT = 38
+        const val PREV_COLUMN_COUNT_37 = 37
         const val PREV_COLUMN_COUNT = 15
         const val LEGACY_COLUMN_COUNT = 12
 
@@ -106,10 +114,39 @@ data class ResearchRun(
         fun formatLatency(seconds: Double): String =
             String.format(Locale.US, "%.3f", if (seconds.isFinite()) seconds else 0.0)
 
+        /**
+         * Nearest-rank percentile of an ascending-sorted sample list; [percent] in 0..100.
+         * Returns 0 for an empty list. Pure and deterministic so before/after stage comparisons
+         * are reproducible from the recorded samples.
+         */
+        fun percentile(sortedAscending: List<Long>, percent: Int): Long {
+            if (sortedAscending.isEmpty()) return 0L
+            val rank = ((percent.coerceIn(0, 100) / 100.0) * sortedAscending.size).toInt()
+                .coerceIn(0, sortedAscending.lastIndex)
+            return sortedAscending[rank]
+        }
+
+        /**
+         * `OBSERVE=12/20/35;n=3;VERIFY=…` summary (p50/p90/p95 ms + sample count per stage),
+         * stages sorted by name for stable diffs. Timings only; the caller guarantees the
+         * samples contain durations, never content.
+         */
+        fun summarizeStages(samplesByStage: Map<String, List<Long>>): String =
+            samplesByStage.entries
+                .filter { it.value.isNotEmpty() }
+                .sortedBy { it.key }
+                .joinToString(";") { (stage, samples) ->
+                    val sorted = samples.sorted()
+                    val p50 = percentile(sorted, 50)
+                    val p90 = percentile(sorted, 90)
+                    val p95 = percentile(sorted, 95)
+                    "$stage=$p50/$p90/$p95;n=${sorted.size}"
+                }
+
         /** Parses one CSV row; returns `null` for the header, blank lines or malformed rows. */
         fun fromCsvRow(row: String): ResearchRun? {
             val cells = CsvCodec.split(row)
-            if (cells.size != COLUMN_COUNT && cells.size != 36 && cells.size != 29 && cells.size != PREV_COLUMN_COUNT && cells.size != LEGACY_COLUMN_COUNT) return null
+            if (cells.size != COLUMN_COUNT && cells.size != PREV_COLUMN_COUNT_37 && cells.size != 36 && cells.size != 29 && cells.size != PREV_COLUMN_COUNT && cells.size != LEGACY_COLUMN_COUNT) return null
             val timestamp = cells[0].toLongOrNull() ?: return null
             val latency = cells[3].toDoubleOrNull() ?: return null
             val llmCalls = cells[4].toIntOrNull() ?: return null
@@ -178,7 +215,8 @@ data class ResearchRun(
                 messageDelayMs = cells.getOrNull(33)?.toLongOrNull() ?: 0L,
                 questionsBeforeStart = cells.getOrNull(34)?.toIntOrNull() ?: 0,
                 fastSkippedSteps = cells.getOrNull(35)?.toIntOrNull() ?: 0,
-                featureMask = cells.getOrNull(36)?.toIntOrNull()?.takeIf { it in 0..31 }
+                featureMask = cells.getOrNull(36)?.toIntOrNull()?.takeIf { it in 0..31 },
+                stageLatencyMs = cells.getOrNull(37).orEmpty()
             )
         }
     }

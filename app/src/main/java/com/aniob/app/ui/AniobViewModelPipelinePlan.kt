@@ -530,6 +530,7 @@ internal suspend fun AniobViewModel.pipelinePropose(
                     // reply's JSON object closes, instead of waiting for the model to stop
                     // talking, for the socket to close and for a full body read.
                     setPhase(AgentPhase.PLANNING, ThinkSource.MODEL_CLOUD, provider = "OmniRoute")
+                    val modelStarted = android.os.SystemClock.uptimeMillis()
                     val raw = omniroute.getNextActionRawStreaming(
                         systemPrompt = systemPrompt,
                         history = priorHistory,
@@ -537,6 +538,10 @@ internal suspend fun AniobViewModel.pipelinePropose(
                         screenshotBase64 = screenshotBase64,
                         maxTokens = if (burstEnabled) BURST_MAX_OUTPUT_TOKENS else 512,
                         onFirstToken = { advancePhase(AgentPhase.STREAMING) }
+                    )
+                    // Model/API latency, kept separate from every on-device stage above.
+                    app.researchTelemetry.recordStage(
+                        "MODEL", android.os.SystemClock.uptimeMillis() - modelStarted
                     )
                     val promptEstTokens = (systemPrompt.length + activePrompt.length) / 4
                     app.researchTelemetry.recordPromptTokens(promptEstTokens)

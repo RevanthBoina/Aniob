@@ -506,4 +506,69 @@ class ResearchTelemetryTest {
         promptTokens = tokens,
         studyPass = pass
     )
+
+    // ---------------------------------------------------------------------------------------------
+    // Stage latency: percentiles, summary format, CSV carry-through
+    // ---------------------------------------------------------------------------------------------
+
+    @Test
+    fun stagePercentilesAreNearestRankAndDeterministic() {
+        val samples = (1L..100L).toList()
+        assertEquals(51L, ResearchRun.percentile(samples, 50))
+        assertEquals(91L, ResearchRun.percentile(samples, 90))
+        assertEquals(96L, ResearchRun.percentile(samples, 95))
+        assertEquals(0L, ResearchRun.percentile(emptyList(), 95))
+        assertEquals(7L, ResearchRun.percentile(listOf(7L), 90))
+    }
+
+    @Test
+    fun stageSummaryIsSortedWithCounts() {
+        val summary = ResearchRun.summarizeStages(
+            mapOf(
+                "VERIFY" to listOf(300L, 100L, 200L),
+                "OBSERVE" to listOf(10L, 12L)
+            )
+        )
+        assertEquals("OBSERVE=12/12/12;n=2;VERIFY=200/300/300;n=3", summary)
+        assertEquals("", ResearchRun.summarizeStages(emptyMap()))
+    }
+
+    @Test
+    fun stageLatencySurvivesCsvRoundTrip() {
+        val run = ResearchRun(
+            timestampMs = 1_700_000_000_000,
+            mode = AblationMode.BASELINE,
+            goal = "type the thing",
+            latencySeconds = 3.5,
+            llmCalls = 1,
+            localInferences = 0,
+            steps = 2,
+            success = true,
+            failureReason = "",
+            intentShortcutUsed = false,
+            rememberCacheHit = false,
+            manuallyOverridden = false,
+            screenshots = 0,
+            promptTokens = 10,
+            studyPass = StudyPass.MEASURED,
+            stageLatencyMs = "OBSERVE=4/9/9;n=2;VERIFY=120/180/180;n=2"
+        )
+        val parsed = ResearchRun.fromCsvRow(run.toCsvRow())
+        requireNotNull(parsed)
+        assertEquals(run.stageLatencyMs, parsed.stageLatencyMs)
+        assertEquals(run, parsed)
+    }
+
+    @Test
+    fun recordedStagesLandOnTheFinishedRun() {
+        val manager = ResearchTelemetryManager(context, clock = { 100L }, logger = {})
+        manager.clearAll()
+        manager.startTask("staged task", runId = "staged")
+        manager.recordStage("OBSERVE", 12L)
+        manager.recordStage("OBSERVE", 30L)
+        manager.recordStage("VERIFY", 240L)
+        manager.recordStage("VERIFY", -1L) // negative durations are dropped, never recorded
+        val run = requireNotNull(manager.endTask(ResearchOutcome.SUCCESS, runId = "staged"))
+        assertEquals("OBSERVE=30/30/30;n=2;VERIFY=240/240/240;n=1", run.stageLatencyMs)
+    }
 }
