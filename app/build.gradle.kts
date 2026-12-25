@@ -17,8 +17,8 @@ android {
     applicationId = "com.aniob.app"
     minSdk = 30
     targetSdk = 35
-    versionCode = 5
-    versionName = "1.0.8"
+    versionCode = System.getenv("VERSION_CODE")?.toIntOrNull()?.takeIf { it > 0 } ?: 5
+    versionName = System.getenv("VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.8"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {

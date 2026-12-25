@@ -571,6 +571,9 @@ fun AniobSettingsScreen(
                 }
             }
 
+            // In-app updates from verified GitHub Releases (no browser required).
+            AniobAppUpdatesCard()
+
             Spacer(modifier = Modifier.height(24.dp))
         }
     }

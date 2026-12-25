@@ -21,6 +21,30 @@ claimed no wrapper was committed — corrected; the wrapper JAR is in the repo.)
   secrets (`RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`,
   `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`) and fails if absent. No signing
   material in commits, logs, or reports.
+- Automatic versioning: `app/build.gradle.kts` accepts `VERSION_CODE` and
+  `VERSION_NAME` from the environment (falling back to the checked-in defaults
+  for local builds). `.github/workflows/release.yml` checks out full git history
+  (`fetch-depth: 0`), sets `VERSION_CODE` monotonically from the commit count
+  (never below `5`), sets `VERSION_NAME` from the pushed `v*` tag, and runs
+  `apksigner verify --print-certs` so every release logs its public signing
+  certificate SHA-256 fingerprint.
+
+## In-app updates
+
+- Settings → **App updates** (`AniobAppUpdatesCard`) checks
+  `https://api.github.com/repos/RevanthBoina/Aniob/releases/latest` via
+  `AniobUpdateChecker` (strict HTTPS + GitHub host allowlist, skips drafts and
+  prereleases).
+- `AniobAppUpdater` downloads the release APK into `cacheDir/updates/`, verifies
+  its SHA-256 checksum (from GitHub's asset `digest` or `checksums.txt`, fail
+  closed), verifies `packageName`, `longVersionCode`, and signing certificate
+  match the installed app, and launches Android's installer through the existing
+  `FileProvider` (`${applicationId}.workflow.fileprovider`).
+- Switching once from a debug-key build to a release-key build still requires
+  one manual uninstall (reported clearly as a different signing key); after
+  that, all releases signed with the same keystore update in place. Android
+  still asks for one-time "Allow from this source" permission and user
+  confirmation of the system update prompt.
 
 ## Credential migration (ADR-0001)
 
