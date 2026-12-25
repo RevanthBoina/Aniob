@@ -14,6 +14,9 @@ jobs:
     steps:
       - name: Checkout Codebase
         uses: actions/checkout@v4
+        with:
+          # Full history lets versionCode advance monotonically on every release tag.
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -46,6 +49,22 @@ jobs:
           printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/my-upload-key.jks"
           keytool -list -keystore "$GITHUB_WORKSPACE/my-upload-key.jks" -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
 
+      - name: Resolve release version
+        id: version
+        run: |
+          set -euo pipefail
+          BASE_CODE=5
+          COMMIT_COUNT=$(git rev-list --count HEAD)
+          VERSION_CODE=$(( COMMIT_COUNT > BASE_CODE ? COMMIT_COUNT : BASE_CODE ))
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            VERSION_NAME="1.0.8-build.${VERSION_CODE}"
+          fi
+          echo "VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "Resolved release version: ${VERSION_NAME} (versionCode=${VERSION_CODE})"
+
       - name: Build Android Release APK
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
@@ -55,6 +74,22 @@ jobs:
         run: |
           set -o pipefail
           ./gradlew :app:assembleRelease --stacktrace 2>&1 | tee build.log
+
+      - name: Verify APK signature and print certificate fingerprint
+        run: |
+          set -euo pipefail
+          APK_PATH=$(find app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: No release APK found under app/build/outputs/apk/release/"
+            exit 1
+          fi
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found under Android SDK build-tools"
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH" | tee signing-info.txt
+          grep -E "Signer #1 certificate SHA-256 digest" signing-info.txt
 
       # Failure diagnostics: the Actions log archive is not always reachable outside GitHub, so a
       # failed build publishes the compiler/Gradle errors as a commit comment on the tagged commit.

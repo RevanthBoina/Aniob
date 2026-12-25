@@ -21,7 +21,8 @@ dispatcher share it).
 | `SET_ALARM` | alarm/timer intents | Feature | Alarm commands | Clock app fallback may open editor | n/a |
 | `READ_EXTERNAL_STORAGE` (≤ API 32) / `READ_MEDIA_*` | MediaStore file queries | Feature | file_find/open/read | Blocked or narrowed (doc_pick SAF path needs no broad access) | File *contents* only via file_read/doc_pick, to the acting model |
 | `MANAGE_EXTERNAL_STORAGE` (all-files) | broad file search | Feature (narrow alternative exists) | file_find/open/read without a SAF uri | Blocked; prompt suggests doc_pick (system picker) or a SAF uri | Prefer picker grants; all-files is the fallback, not the default ask |
-| `INTERNET` / `ACCESS_NETWORK_STATE` | model providers, model downloads | Core for cloud/local-server models | Provider calls | Local models unaffected | See PROVIDERS_AND_EGRESS.md |
+| `INTERNET` / `ACCESS_NETWORK_STATE` | model providers, model downloads, update checks | Core for cloud/local-server models | Provider calls | Local models unaffected | See PROVIDERS_AND_EGRESS.md |
+| `REQUEST_INSTALL_PACKAGES` | user-initiated in-app APK updates from GitHub Releases | Optional | User taps Download & install in Settings → App updates | Opens Android's "Install unknown apps" toggle for Aniob; fallback release-page link remains available | Only HTTPS GitHub release URLs, fail-closed SHA-256 + signing-certificate verification; Android still prompts the user |
 | `USE_FULL_SCREEN_INTENT`, `WAKE_LOCK`, `VIBRATE` | task alerts/wakefulness | Support | — | — | n/a |
 
 ## Consent rules
